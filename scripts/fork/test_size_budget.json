@@ -52,7 +52,7 @@
     "crates/jcode-tui/src/tui/ui_tests/tools.rs": 1476,
     "src/cli/args/tests.rs": 1239,
     "src/cli/commands_tests.rs": 1737,
-    "crates/jcode-app-core/src/server/client_actions_tests.rs": 1325,
+    "crates/jcode-app-core/src/server/client_actions_tests.rs": 1354,
     "crates/jcode-app-core/src/server/client_state_tests.rs": 1241
   },
   "version": 1

@@ -1041,6 +1041,7 @@ async fn repeated_load_reuses_attachment_and_active_peer_identity() {
             native_ssh_protocol: None,
             capabilities: crate::protocol::server_capabilities(),
             user_connected_session_ids: None,
+            user_connected_session_dirs: None,
         })
         .unwrap();
         writer

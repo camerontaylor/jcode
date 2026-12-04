@@ -39,7 +39,7 @@ env:
   # scripts/fork/fmt-check.sh to work out which .rs files are fork carries.
   # UPDATE THIS when the Desvio base moves. The quality job's checkout needs it
   # locally, so it fetches full history (fetch-depth: 0).
-  FORK_UPSTREAM_BASE: d31f9cd9c36ba73ea3b3de66649648c2963a1542
+  FORK_UPSTREAM_BASE: 57ef87ac5efc7c53a1b66b5b884ef4104798623e
 
 jobs:
   quality:

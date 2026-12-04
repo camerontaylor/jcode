@@ -136,17 +136,29 @@ mod turn_envelope_tests {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn run_tui_client(
-    resume_session: Option<String>,
-    startup_hints: Option<setup_hints::StartupHints>,
-    server_spawning: bool,
-    fresh_spawn: bool,
-    remote_working_dir: Option<String>,
-    onboarding_sim: bool,
-    update_sim: bool,
-    startup_model: Option<String>,
-) -> Result<()> {
+#[derive(Default)]
+pub struct TuiLaunchOptions {
+    pub resume_session: Option<String>,
+    pub startup_hints: Option<setup_hints::StartupHints>,
+    pub server_spawning: bool,
+    pub fresh_spawn: bool,
+    pub remote_working_dir: Option<String>,
+    pub onboarding_sim: bool,
+    pub update_sim: bool,
+    pub initial_model_spec: Option<String>,
+}
+
+pub async fn run_tui_client(options: TuiLaunchOptions) -> Result<()> {
+    let TuiLaunchOptions {
+        resume_session,
+        startup_hints,
+        server_spawning,
+        fresh_spawn,
+        remote_working_dir,
+        onboarding_sim,
+        update_sim,
+        initial_model_spec,
+    } = options;
     startup_profile::mark("tui_client_enter");
     let (terminal, tui_runtime) = init_tui_runtime()?;
     startup_profile::mark("tui_terminal_init");
@@ -203,7 +215,7 @@ pub async fn run_tui_client(
     startup_profile::mark("terminal_title");
 
     let mut app = tui::App::new_for_remote_with_options(resume_session.clone(), fresh_spawn);
-    app.set_startup_model(startup_model);
+    app.set_startup_model(initial_model_spec);
     if should_show_server_spawning(server_spawning).await {
         app.set_server_spawning();
     }

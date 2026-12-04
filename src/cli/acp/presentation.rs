@@ -764,6 +764,7 @@ pub(super) fn initialize_result(_params: &Value, profile: AcpProfile) -> Value {
         },
         "sessionCapabilities": {
             "close": {},
+            "fork": {},
             "resume": {},
             "list": {},
         }

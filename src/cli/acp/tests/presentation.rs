@@ -73,6 +73,7 @@ async fn acp_new_and_resumed_sessions_advertise_server_failover() {
                 native_ssh_protocol: None,
                 capabilities: crate::protocol::server_capabilities(),
                 user_connected_session_ids: None,
+                user_connected_session_dirs: None,
             })
             .unwrap();
             writer

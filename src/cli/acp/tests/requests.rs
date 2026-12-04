@@ -713,3 +713,46 @@ fn plan_update_initial_empty_resume_is_silent_but_later_clear_is_published() {
     assert!(plan_update(&mut last, &todo_snapshot(json!([]))).is_some());
     assert!(plan_update(&mut last, &todo_snapshot(json!([]))).is_none());
 }
+
+#[test]
+fn fork_cwd_is_optional_but_must_be_absolute() {
+    assert_eq!(optional_absolute_cwd(&json!({})).unwrap(), None);
+    assert_eq!(optional_absolute_cwd(&json!({"cwd": "  "})).unwrap(), None);
+    assert_eq!(
+        optional_absolute_cwd(&json!({"cwd": "/work/tree"})).unwrap(),
+        Some(PathBuf::from("/work/tree"))
+    );
+    assert!(
+        optional_absolute_cwd(&json!({"cwd": "work/tree"}))
+            .unwrap_err()
+            .contains("must be absolute")
+    );
+}
+
+#[test]
+fn fork_rejects_unsupported_options_instead_of_ignoring_them() {
+    assert!(validate_session_fork_params(&json!({"sessionId": "s"})).is_ok());
+    assert!(
+        validate_session_fork_params(
+            &json!({"sessionId": "s", "cursorId": null, "mcpServers": []})
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_session_fork_params(&json!({"sessionId": "s", "cursorId": "cur_1"}))
+            .unwrap_err()
+            .contains("cursors")
+    );
+    assert!(
+        validate_session_fork_params(
+            &json!({"sessionId": "s", "mcpServers": [{"name": "server"}]})
+        )
+        .unwrap_err()
+        .contains("not supported")
+    );
+    assert!(
+        validate_session_fork_params(&json!({"sessionId": "s", "mcpServers": "server"}))
+            .unwrap_err()
+            .contains("must be an array")
+    );
+}

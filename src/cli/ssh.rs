@@ -198,9 +198,13 @@ async fn run_unix(args: Args) -> Result<()> {
     let startup_model =
         super::provider_init::startup_model_spec(&args.provider, args.model.as_deref());
     let result = tokio::select! {
-        result = super::tui_launch::run_tui_client(
-            args.resume.clone(), None, false, true, Some(working_dir.clone()), false, false, startup_model,
-        ) => result,
+        result = super::tui_launch::run_tui_client(super::tui_launch::TuiLaunchOptions {
+            resume_session: args.resume.clone(),
+            fresh_spawn: true,
+            remote_working_dir: Some(working_dir.clone()),
+            initial_model_spec: startup_model,
+            ..Default::default()
+        }) => result,
         _ = hup.recv() => Ok(()),
         _ = term.recv() => Ok(()),
         _ = interrupt.recv() => Ok(()),
