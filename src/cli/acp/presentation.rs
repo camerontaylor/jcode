@@ -762,6 +762,9 @@ pub(super) fn initialize_result(_params: &Value, profile: AcpProfile) -> Value {
             "http": false,
             "sse": false,
         },
+        // `session/fork` is served but not advertised: the contract withholds
+        // session fork until a consumer needs it (ACP_FORK_INTERFACE.md
+        // [C-ERRORS-P01]).
         "sessionCapabilities": {
             "close": {},
             "resume": {},

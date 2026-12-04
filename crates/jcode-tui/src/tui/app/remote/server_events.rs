@@ -1,3 +1,10 @@
+#[path = "server_events_reload_guard.rs"]
+mod reload_guard;
+use reload_guard::{
+    auto_reload_loop_guard_tripped_at, clear_auto_reload_loop_guard,
+    format_next_auto_reload_loop_guard,
+};
+
 use super::*;
 #[path = "server_events_event_dispatch.rs"]
 mod event_dispatch;
@@ -29,23 +36,6 @@ fn parse_auto_reload_loop_guard(raw: &str) -> Option<(u64, u32)> {
     Some((ts.parse().ok()?, count.parse().ok()?))
 }
 
-fn format_next_auto_reload_loop_guard(prev: Option<&str>, now_secs: u64) -> String {
-    let next_count = prev
-        .and_then(parse_auto_reload_loop_guard)
-        .filter(|(ts, _)| now_secs.saturating_sub(*ts) <= AUTO_RELOAD_LOOP_WINDOW_SECS)
-        .map(|(_, count)| count.saturating_add(1))
-        .unwrap_or(1);
-    format!("{now_secs}:{next_count}")
-}
-
-fn auto_reload_loop_guard_tripped_at(raw: Option<&str>, now_secs: u64) -> bool {
-    raw.and_then(parse_auto_reload_loop_guard)
-        .is_some_and(|(ts, count)| {
-            now_secs.saturating_sub(ts) <= AUTO_RELOAD_LOOP_WINDOW_SECS
-                && count >= AUTO_RELOAD_LOOP_MAX_ATTEMPTS
-        })
-}
-
 pub(super) fn record_auto_reload_attempt() {
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -63,12 +53,6 @@ fn auto_reload_loop_guard_tripped() -> bool {
         .unwrap_or(0);
     let raw = std::env::var(AUTO_RELOAD_LOOP_GUARD_ENV).ok();
     auto_reload_loop_guard_tripped_at(raw.as_deref(), now_secs)
-}
-
-fn clear_auto_reload_loop_guard() {
-    if std::env::var_os(AUTO_RELOAD_LOOP_GUARD_ENV).is_some() {
-        crate::env::remove_var(AUTO_RELOAD_LOOP_GUARD_ENV);
-    }
 }
 
 /// Parse a jcode version string into an orderable `(major, minor, patch)`, but
@@ -475,17 +459,14 @@ fn handle_server_event_inner(
                 intent: ToolCall::intent_from_input(&parsed_input),
                 thought_signature: None,
             };
-            if let Some(key) = App::experimental_feature_key_for_tool(&tool_call) {
-                app.note_experimental_feature_use(key);
-            }
-            if tool_call.name == "swarm" {
-                app.maybe_surface_swarm_config_hint();
-            }
+            app.note_tool_exec_features(&tool_call);
             if let Some(tc) = app.streaming_tool_calls.iter_mut().find(|tc| tc.id == id) {
                 tc.input = parsed_input;
                 tc.refresh_intent_from_input();
             }
             remote.handle_tool_exec(&id, &name);
+            // ToolExec is authoritative: a late phase event must not leave long tools looking post-response.
+            app.status = ProcessingStatus::RunningTool(name.clone());
             app.observe_tool_call(&tool_call);
             eager_stream_redraw
                 || app.side_panel.focused_page_id.as_deref()
@@ -1484,7 +1465,11 @@ fn handle_server_event_inner(
             app.cloud_environment_session_changed(&session_id);
             app.remote_session_id = Some(session_id.clone());
             crate::set_current_session(&session_id);
-            app.note_client_focus(true);
+            if app.client_focused() {
+                app.note_client_focus(true);
+            } else {
+                app.note_client_session_only();
+            }
             app.update_terminal_title();
             false
         }
@@ -1785,7 +1770,11 @@ fn handle_server_event_inner(
             history_laps.push(("pre_set_session", history_lap.elapsed().as_millis()));
             history_lap = Instant::now();
             crate::set_current_session(&session_id);
-            app.note_client_focus(true);
+            if app.client_focused() {
+                app.note_client_focus(true);
+            } else {
+                app.note_client_session_only();
+            }
             let session_changed = prev_session_id.as_deref() != Some(session_id.as_str());
             if session_changed {
                 app.recent_history_paging = Default::default();
@@ -2990,7 +2979,7 @@ fn handle_server_event_inner(
                 }
                 app.push_turn_footer(duration);
             }
-            app.mark_soft_interrupt_injected(&content);
+            let injected_images = app.mark_soft_interrupt_injected(&content);
             let role = display_role.unwrap_or_else(|| "user".to_string());
             if role == "background_task" {
                 if let Some(completed) =
@@ -3050,9 +3039,13 @@ fn handle_server_event_inner(
                 }
             } else if role == jcode_tui_messages::jarvis::JARVIS_USER_ROLE {
                 app.push_display_message(DisplayMessage::jarvis_user(content.clone()));
+                if !injected_images.is_empty() {
+                    app.publish_user_image_previews(&injected_images);
+                }
             } else {
                 // Do not coalesce repeated system injections: each delivery is
                 // its own event in the conversation timeline.
+                let is_user = role == "user";
                 let title = (role == "system").then(|| "Context notification".to_string());
                 app.push_display_message(DisplayMessage {
                     role,
@@ -3062,6 +3055,9 @@ fn handle_server_event_inner(
                     title,
                     tool_data: None,
                 });
+                if is_user && !injected_images.is_empty() {
+                    app.publish_user_image_previews(&injected_images);
+                }
             }
             if let Some(n) = tools_skipped {
                 app.set_status_notice(format!("⚡ {} tool(s) skipped", n));
@@ -3312,11 +3308,11 @@ fn handle_server_event_inner(
         }
         ServerEvent::Transcript { text, mode } => {
             apply_transcript_event(app, text, mode);
-            false
+            true
         }
         ServerEvent::VoiceActivity { activity } => {
             app.apply_external_voice_activity(activity);
-            false
+            true
         }
         ServerEvent::InputShellResult { result } => {
             app.push_display_message(DisplayMessage::system(

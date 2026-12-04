@@ -575,6 +575,7 @@ fn session_state_from_peers_becomes_an_update_and_replies_still_route() {
         native_ssh_protocol: None,
         capabilities: vec!["turn_origin".to_string()],
         user_connected_session_ids: None,
+        user_connected_session_dirs: None,
     });
     assert!(matches!(
         drain(&mut probe).as_slice(),
