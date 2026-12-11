@@ -291,7 +291,7 @@ pub(super) async fn start_processing_message(
         system_reminder = None;
     }
     if !agent_guard.set_remote_active_skill(active_skill.clone()) {
-        let skill_name = active_skill.as_deref().unwrap_or_default();
+        let skill_name = active_skill.as_deref().unwrap_or("");
         let _ = client_event_tx.send(ServerEvent::Error {
             id,
             message: format!("Skill '{skill_name}' is not installed on the server"),
@@ -416,6 +416,9 @@ pub(super) async fn start_processing_message(
                 id, error
             )),
         }
+        let _ = tx.send(ServerEvent::StatusDetail {
+            detail: crate::protocol::turn_step_detail("waiting for agent to release session"),
+        });
         let (completion_report, push_body, push_title, push_dir) = {
             let agent = report_agent.lock().await;
             (
@@ -822,6 +825,9 @@ pub(super) fn queue_soft_interrupt(
         message.client_id.is_some()
     ));
     let queued = session_control.queue_transport_input(message);
+    if queued {
+        crate::wait_registry::notify_user_input(&session_control.session_id);
+    }
     let ack_queued = client_event_tx.send(ServerEvent::Ack { id }).is_ok();
     crate::logging::info(&format!(
         "SERVER_SOFT_INTERRUPT_QUEUE_RESULT id={} session={} queued={} ack_queued={}",
