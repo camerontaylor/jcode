@@ -54,7 +54,10 @@ fn question_index(name: &str) -> Option<u32> {
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    digits.parse().ok().filter(|index| (1..=64).contains(index))
+    match digits.parse() {
+        Ok(index @ 1..=64) => Some(index),
+        _ => None,
+    }
 }
 
 fn parse_question(

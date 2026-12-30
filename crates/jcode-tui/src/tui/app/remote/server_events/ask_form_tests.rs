@@ -199,7 +199,7 @@ fn answer_and_submit(app: &mut crate::tui::app::App, request_id: u64) -> Elicita
         KeyModifiers::NONE,
         None,
     ));
-    ask_form::record_response_id(app, request_id);
+    ask_form::record_response_id(request_id);
     response
 }
 
@@ -267,7 +267,7 @@ fn same_session_history_preserves_forms_drafts_and_response_ids() {
     go_to_submit(&mut fixture.app);
     let response = expect_send(fixture.key(KeyCode::Enter));
     assert_eq!(accept_content(&response).get("q1"), Some(&json!("a")));
-    ask_form::record_response_id(&mut fixture.app, 77);
+    ask_form::record_response_id(77);
 
     // A later refresh still keeps the response ownership.
     fixture.feed(history(SESSION));
@@ -458,7 +458,7 @@ fn duplicate_submit_is_ignored_while_a_response_is_outstanding() {
 
     expect_consumed(fixture.key(KeyCode::Enter));
     expect_consumed(fixture.key(KeyCode::Char('2')));
-    ask_form::record_response_id(&mut fixture.app, 21);
+    ask_form::record_response_id(21);
     assert_eq!(accept_content(&first).get("q1"), Some(&json!("a")));
 }
 

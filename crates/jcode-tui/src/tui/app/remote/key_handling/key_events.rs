@@ -123,7 +123,7 @@ async fn handle_key_with_origin(
                 .send_elicitation_response(&session_id, &elicitation_id, response)
                 .await
             {
-                Ok(id) => crate::tui::ask_form::record_response_id(app, id),
+                Ok(id) => crate::tui::ask_form::record_response_id(id),
                 Err(error) => crate::tui::ask_form::send_failed(app, &error.to_string()),
             }
             return Ok(());
