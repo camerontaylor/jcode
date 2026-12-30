@@ -43,7 +43,7 @@ impl Provider for MockProvider {
 fn ensure_test_jcode_home() {
     use std::sync::OnceLock;
     static TEST_HOME: OnceLock<std::path::PathBuf> = OnceLock::new();
-    if std::env::var_os("JCODE_HOME").is_some() {
+    if jcode_env::var_os("JCODE_HOME").is_some() {
         return;
     }
     let path = TEST_HOME.get_or_init(|| {
