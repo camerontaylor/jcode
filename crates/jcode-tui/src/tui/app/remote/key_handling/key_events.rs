@@ -5,12 +5,18 @@ pub(in crate::tui::app) async fn handle_remote_key_event(
     event: KeyEvent,
     remote: &mut RemoteConnection,
 ) -> Result<()> {
-    handle_remote_key_internal(
+    if ignore_hosted_enter_repeat(app, &event) {
+        return Ok(());
+    }
+    handle_key_with_origin(
         app,
         event.code,
         event.modifiers,
         remote,
         input::text_input_for_key_event(&event),
+        event.kind == KeyEventKind::Press
+            && event.code == KeyCode::Enter
+            && event.modifiers.is_empty(),
     )
     .await
 }
@@ -21,6 +27,17 @@ pub(super) async fn handle_remote_key_internal(
     modifiers: KeyModifiers,
     remote: &mut RemoteConnection,
     text_input: Option<String>,
+) -> Result<()> {
+    handle_key_with_origin(app, code, modifiers, remote, text_input, false).await
+}
+
+async fn handle_key_with_origin(
+    app: &mut App,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    remote: &mut RemoteConnection,
+    text_input: Option<String>,
+    terminal_enter: bool,
 ) -> Result<()> {
     app.wake_idle_hibernation();
     let mut code = code;
@@ -106,7 +123,7 @@ pub(super) async fn handle_remote_key_internal(
                 .send_elicitation_response(&session_id, &elicitation_id, response)
                 .await
             {
-                Ok(id) => crate::tui::ask_form::record_response_id(app, id),
+                Ok(id) => crate::tui::ask_form::record_response_id(id),
                 Err(error) => crate::tui::ask_form::send_failed(app, &error.to_string()),
             }
             return Ok(());
@@ -209,9 +226,6 @@ pub(super) async fn handle_remote_key_internal(
     }
 
     if input::is_next_prompt_new_session_hotkey(code, modifiers) {
-        if app_mod::commands_dispatch::ssh_local_action_blocked(app, "New-session routing") {
-            return Ok(());
-        }
         app.toggle_next_prompt_new_session_routing();
         return Ok(());
     }
@@ -231,6 +245,10 @@ pub(super) async fn handle_remote_key_internal(
             return Ok(());
         }
         app.handle_new_terminal_hotkey();
+        return Ok(());
+    }
+
+    if app.handle_local_resume_key(code, modifiers) {
         return Ok(());
     }
 
@@ -273,50 +291,17 @@ pub(super) async fn handle_remote_key_internal(
     }
 
     if app.toggle_keys.auto_poke.matches(code, modifiers) {
-        if crate::tui::is_ssh_remote() {
-            let args = if app.auto_poke_incomplete_todos {
-                vec!["off".to_string()]
-            } else if app.is_processing {
-                vec!["on".to_string()]
-            } else {
-                Vec::new()
-            };
-            remote.runtime_command("poke", args).await?;
-            app.set_status_notice("Requested remote poke toggle");
-            return Ok(());
-        }
-        if app.auto_poke_incomplete_todos {
-            let cleared = app_mod::commands::disable_auto_poke(app);
-            app.set_status_notice("Poke: OFF");
-            app.push_display_message(DisplayMessage::system(
-                app_mod::commands::poke_disabled_message(cleared),
-            ));
+        // The daemon owns the policy even when its socket is local. Mirror
+        // state only on RuntimeCommandResult, not optimistically on keypress.
+        let args = if app.auto_poke_incomplete_todos {
+            vec!["off".to_string()]
+        } else if app.is_processing {
+            vec!["on".to_string()]
         } else {
-            match app_mod::commands::activate_auto_poke(app) {
-                app_mod::commands::PokeActivation::EnabledNoIncomplete => {
-                    app.push_display_message(DisplayMessage::system(
-                        app_mod::commands::poke_enabled_without_incomplete_message(),
-                    ));
-                }
-                app_mod::commands::PokeActivation::Queued => {
-                    app.push_display_message(DisplayMessage::system(
-                        app_mod::commands::poke_queued_display_message(),
-                    ));
-                }
-                app_mod::commands::PokeActivation::SendNow {
-                    incomplete_count,
-                    poke_msg,
-                } => {
-                    app.push_display_message(DisplayMessage::system(
-                        app_mod::commands::poke_triggered_display_message(incomplete_count),
-                    ));
-
-                    let _ =
-                        begin_remote_send(app, remote, poke_msg, vec![], true, None, true, 0).await;
-                    app.visible_turn_started = Some(Instant::now());
-                }
-            }
-        }
+            Vec::new()
+        };
+        remote.runtime_command("poke", args).await?;
+        app.set_status_notice("Requested remote poke toggle");
         return Ok(());
     }
 
@@ -350,16 +335,12 @@ pub(super) async fn handle_remote_key_internal(
         return Ok(());
     }
 
-    // Swarm views: Alt+N cycles chat → inline controls → full live page → chat.
-    // Selection/open/prompt controls stay available in both active views, while
-    // plain typing continues to flow to the chat input.
+    // Alt+N toggles the dedicated swarm page. Passive worker status lives in
+    // pinned todos rather than a separate inline controls strip.
     if app.toggle_keys.swarm_panel_focus.matches(code, modifiers) {
         match app.cycle_swarm_panel_view() {
             app_mod::tui_state::SwarmPanelView::Chat => {
                 app.set_status_notice("Swarm view closed");
-            }
-            app_mod::tui_state::SwarmPanelView::Controls => {
-                app.set_status_notice(crate::tui::keybind::swarm_view_hint("full page"));
             }
             app_mod::tui_state::SwarmPanelView::FullPage => {
                 app.set_status_notice(crate::tui::keybind::swarm_page_hint());
@@ -426,6 +407,10 @@ pub(super) async fn handle_remote_key_internal(
         return Ok(());
     }
     if app.handle_diff_pane_focus_key(code, modifiers) {
+        return Ok(());
+    }
+
+    if input::handle_ctrl_alt_word_navigation(app, code, modifiers) {
         return Ok(());
     }
 
@@ -716,6 +701,32 @@ pub(super) async fn handle_remote_key_internal(
         }
     }
 
+    // Never let a queued command, replay, key repeat, or synthetic Enter
+    // acknowledge a tool effect, nor send the acknowledgement as a prompt.
+    if (code == KeyCode::Enter || input::is_alternate_enter(code, modifiers))
+        && app.input.split_whitespace().next() == Some("/acknowledge-turn")
+    {
+        if terminal_enter
+            && code == KeyCode::Enter
+            && modifiers.is_empty()
+            && let Some(session) = remote.session_id()
+            && crate::tui::app::remote::server_events::hosted_viewer(app, remote, session)
+            && app.pending_images.is_empty()
+            && !app.submit_input_on_startup
+            && let Some(challenge) = crate::serverless_client::unknown_turn_code(session)
+            && app.input.trim() == format!("/acknowledge-turn {challenge}")
+        {
+            let args = vec![session.to_owned(), challenge];
+            remote.runtime_command("acknowledge_turn", args).await?;
+            app.input.clear();
+            app.cursor_pos = 0;
+            app.set_status_notice("Checking the original serverless turn. Nothing was resent.");
+        } else {
+            app.set_status_notice("Check the workspace, then enter the exact acknowledgement in the original idle chat.");
+        }
+        return Ok(());
+    }
+
     if input::is_alternate_enter(code, modifiers) && input::try_queue_command(app) {
         return Ok(());
     }
@@ -726,7 +737,9 @@ pub(super) async fn handle_remote_key_internal(
         }
 
         if !app.input.is_empty() {
-            let prepared = input::take_prepared_input(app);
+            let Some(prepared) = take_remote_draft(app, remote) else {
+                return Ok(());
+            };
 
             if app.route_next_prompt_to_new_session {
                 route_prepared_input_to_new_remote_session(app, remote, prepared).await?;
@@ -736,7 +749,7 @@ pub(super) async fn handle_remote_key_internal(
             match app.send_action(true) {
                 SendAction::Submit => submit_prepared_remote_input(app, remote, prepared).await?,
                 SendAction::Queue => {
-                    app.queued_messages.push(prepared.expanded);
+                    queue_prepared_remote_input(app, prepared);
                 }
                 SendAction::Interleave => {
                     app.send_interleave_now(prepared.expanded, prepared.images, remote)
@@ -834,7 +847,7 @@ pub(super) async fn handle_remote_key_internal(
             app.autocomplete();
         }
         KeyCode::Enter => {
-            submit_remote_enter_input(app, remote).await?;
+            submit_remote_enter_input(app, remote, terminal_enter).await?;
         }
         KeyCode::Up | KeyCode::PageUp => {
             let inc = if code == KeyCode::PageUp { 10 } else { 1 };
@@ -871,10 +884,14 @@ pub(super) async fn handle_remote_key_internal(
                         .queued_messages
                         .iter()
                         .any(|message| app_mod::commands::is_poke_message(message));
+                // Esc without a redirect pauses daemon-owned continuation until
+                // the user sends a new prompt. Send the control before
+                // cancellation reaches a turn boundary.
+                remote.runtime_command("poke", vec!["pause".into()]).await?;
                 remote.cancel_with_reason("keyboard_escape").await?;
                 if disabled_auto_poke {
                     app_mod::commands::disable_auto_poke(app);
-                    app.set_status_notice("Interrupting... Auto-poke OFF");
+                    app.set_status_notice("Interrupting... Auto-poke paused");
                 } else {
                     app.set_status_notice("Interrupting...");
                 }

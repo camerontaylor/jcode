@@ -34,108 +34,20 @@ fn make_session(id: &str, short_name: &str, is_debug: bool, status: SessionStatu
     make_session_with_flags(id, short_name, is_debug, false, status)
 }
 
-/// Copy the highlighted session without changing selection and report failures.
-#[test]
-fn copy_session_identifier_reports_success_and_failure() {
-    let session = make_session("session_alpha", "alpha", false, SessionStatus::Closed);
-    let mut picker = SessionPicker::new(vec![session]);
-    let mut copied = String::new();
-    picker.copy_selected_session_with(|id| {
-        copied = id.to_owned();
-        true
-    });
-    assert_eq!(copied, "session_alpha");
-    assert_eq!(picker.copy_notice, Some("Session ID copied"));
-    assert_eq!(picker.selected_session().unwrap().id, "session_alpha");
-    picker.copy_selected_session_with(|_| false);
-    assert_eq!(picker.copy_notice, Some("Could not copy to clipboard"));
-}
-
-/// Copy the actual external identifier and label Pi's path accurately.
-#[test]
-fn copy_external_session_uses_resume_target() {
-    let mut session = make_session("internal-id", "external", false, SessionStatus::Closed);
-    session.resume_target = ResumeTarget::PiSession {
-        session_path: "pi/session.jsonl".into(),
-    };
-    let mut picker = SessionPicker::new(vec![session]);
-    picker.copy_selected_session_with(|id| {
-        assert_eq!(id, "pi/session.jsonl");
-        true
-    });
-    assert_eq!(picker.copy_notice, Some("Session path copied"));
-}
-
-/// Search still accepts y as text and the copy action handles an empty list.
-#[test]
-fn copy_shortcut_does_not_interfere_with_search_or_empty_picker() {
-    let mut picker = SessionPicker::new(Vec::new());
-    picker
-        .handle_overlay_key(KeyCode::Char('y'), KeyModifiers::empty())
-        .unwrap();
-    assert_eq!(picker.copy_notice, Some("No session selected"));
-    picker
-        .handle_overlay_key(KeyCode::Char('/'), KeyModifiers::empty())
-        .unwrap();
-    picker
-        .handle_overlay_key(KeyCode::Char('y'), KeyModifiers::empty())
-        .unwrap();
-    assert_eq!(picker.search_query, "y");
-    assert_eq!(picker.copy_notice, None);
-}
-
-/// The picker shortcut invokes the shared clipboard implementation.
-#[test]
-fn copy_shortcut_copies_highlighted_session() {
-    let _lock = crate::tui::ui::render_state_test_lock();
-    let mut picker = SessionPicker::new(vec![make_session(
-        "session_alpha",
-        "alpha",
-        false,
-        SessionStatus::Closed,
-    )]);
-    picker
-        .handle_overlay_key(KeyCode::Char('y'), KeyModifiers::empty())
-        .unwrap();
-    assert_eq!(picker.copy_notice, Some("Session ID copied"));
-}
-
-/// The picker advertises the shortcut and shows the result in its footer.
-#[test]
-fn copy_shortcut_and_result_are_visible() {
-    let _lock = crate::tui::ui::render_state_test_lock();
-    let mut picker = SessionPicker::new(vec![make_session(
-        "session_alpha",
-        "alpha",
-        false,
-        SessionStatus::Closed,
-    )]);
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
-    terminal.draw(|frame| picker.render(frame)).unwrap();
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
-    assert!(text.contains("y copy ID"));
-    picker
-        .handle_overlay_key(KeyCode::Char('y'), KeyModifiers::empty())
-        .unwrap();
-    terminal.draw(|frame| picker.render(frame)).unwrap();
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
-    assert!(text.contains("Session ID copied"));
-}
-
 #[path = "session_picker_tests/identity_search.rs"]
 mod identity_search;
+
+fn preview_text(role: &str, content: impl Into<String>) -> PreviewMessage {
+    PreviewMessage {
+        role: role.into(),
+        content: content.into(),
+        tool_calls: Vec::new(),
+        tool_data: None,
+        duration_secs: None,
+        title: None,
+        timestamp: None,
+    }
+}
 
 fn make_session_with_flags(
     id: &str,
@@ -148,24 +60,8 @@ fn make_session_with_flags(
     let title = "Test session".to_string();
     let working_dir = Some("/tmp".to_string());
     let messages_preview = vec![
-        PreviewMessage {
-            role: "user".to_string(),
-            content: "hello".to_string(),
-            tool_calls: Vec::new(),
-            tool_data: None,
-            duration_secs: None,
-            title: None,
-            timestamp: None,
-        },
-        PreviewMessage {
-            role: "assistant".to_string(),
-            content: "world".to_string(),
-            tool_calls: Vec::new(),
-            tool_data: None,
-            duration_secs: None,
-            title: None,
-            timestamp: None,
-        },
+        preview_text("user", "hello"),
+        preview_text("assistant", "world"),
     ];
     let search_index = build_search_index(
         id,
@@ -211,101 +107,9 @@ fn make_session_with_flags(
             session_id: id.to_string(),
         },
         external_path: None,
+        user_intention: None,
         todo_statuses: Vec::new(),
     }
-}
-
-#[test]
-fn cloud_filter_supports_flat_sessions_and_debug_visibility() {
-    let local = make_session("local", "local", false, SessionStatus::Closed);
-    let mut cloud = make_session("cloud", "cloud", false, SessionStatus::Closed);
-    cloud.server_icon = Some("☁".into());
-    let mut debug_cloud = cloud.clone();
-    debug_cloud.id = "debug_cloud".into();
-    debug_cloud.is_debug = true;
-    let mut picker = SessionPicker::new(vec![local, cloud, debug_cloud]);
-    picker.filter_mode = SessionFilterMode::Cloud;
-    picker.rebuild_items();
-    assert_eq!(picker.visible_sessions.len(), 1);
-    assert_eq!(picker.selected_session().unwrap().id, "cloud");
-    assert_eq!(picker.hidden_test_count, 1);
-    picker.toggle_test_sessions();
-    assert_eq!(picker.visible_sessions.len(), 2);
-    assert_eq!(picker.hidden_test_count, 0);
-    picker.cycle_filter_mode_backwards();
-    assert_eq!(picker.filter_mode, SessionFilterMode::All);
-    picker.cycle_filter_mode();
-    assert_eq!(picker.filter_mode, SessionFilterMode::Cloud);
-}
-
-#[test]
-fn cloud_history_mixes_with_local_and_preserves_real_servers_and_saved_boost() {
-    let now = Utc::now();
-    let mut local = make_session("local", "local", false, SessionStatus::Closed);
-    local.last_message_time = now;
-    let mut cloud = make_session("cloud", "cloud", false, SessionStatus::Closed);
-    cloud.server_name = Some("cloud: host".into());
-    cloud.server_icon = Some("☁".into());
-    cloud.last_message_time = now - ChronoDuration::minutes(2);
-    let mut old_local = local.clone();
-    old_local.id = "old_local".into();
-    old_local.last_message_time = now - ChronoDuration::minutes(3);
-    let mut saved_cloud = cloud.clone();
-    saved_cloud.id = "saved_cloud".into();
-    saved_cloud.saved = true;
-    let cloud_group = ServerGroup {
-        name: "cloud: host".into(),
-        icon: "☁".into(),
-        version: String::new(),
-        git_hash: String::new(),
-        is_running: false,
-        sessions: vec![cloud, saved_cloud],
-    };
-    let mut picker = SessionPicker::new_grouped(vec![cloud_group], vec![old_local, local]);
-    let ids = |picker: &SessionPicker| {
-        picker
-            .visible_session_iter()
-            .map(|session| session.id.clone())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(ids(&picker), ["saved_cloud", "local", "cloud", "old_local"]);
-    assert!(matches!(
-        picker.items[0],
-        PickerItem::SavedHeader { session_count: 1 }
-    ));
-    assert!(!picker.items.iter().any(|item| matches!(
-        item,
-        PickerItem::ServerHeader { .. } | PickerItem::OrphanHeader { .. }
-    )));
-
-    let real = make_session("real", "real", false, SessionStatus::Closed);
-    picker.all_server_groups.push(ServerGroup {
-        name: "real server".into(),
-        icon: "🛰".into(),
-        version: "1".into(),
-        git_hash: String::new(),
-        is_running: true,
-        sessions: vec![real],
-    });
-    picker.rebuild_items();
-    assert_eq!(
-        ids(&picker),
-        ["saved_cloud", "real", "local", "cloud", "old_local"]
-    );
-    assert!(picker.items.iter().any(|item| matches!(item, PickerItem::ServerHeader { name, session_count: 1, .. } if name == "real server")));
-    picker.filter_mode = SessionFilterMode::Cloud;
-    picker.rebuild_items();
-    assert_eq!(ids(&picker), ["cloud", "saved_cloud"]);
-    assert!(
-        picker
-            .items
-            .iter()
-            .all(|item| matches!(item, PickerItem::Session))
-    );
-    picker.search_query = "local".into();
-    picker.rebuild_items();
-    wait_for_picker_search(&mut picker);
-    assert!(picker.visible_sessions.is_empty());
 }
 
 #[test]
@@ -864,7 +668,7 @@ fn resume_search_battery_prompt_outranks_incidental_tool_mentions() {
 fn test_loading_preview_refreshes_search_index_for_picker_filtering() {
     let _env_lock = crate::storage::lock_test_env();
     let temp = tempfile::tempdir().expect("temp dir");
-    let previous_home = std::env::var("JCODE_HOME").ok();
+    let previous_home = jcode_env::var("JCODE_HOME").ok();
     crate::env::set_var("JCODE_HOME", temp.path());
 
     let mut session = Session::create_with_id(
@@ -878,7 +682,8 @@ fn test_loading_preview_refreshes_search_index_for_picker_filtering() {
         content: vec![crate::message::ContentBlock::Text {
             text: "needle hidden outside the initial picker summary".to_string(),
             cache_control: None,
-        }],
+        }]
+        .into(),
         display_role: None,
         timestamp: None,
         tool_duration_ms: None,
@@ -917,15 +722,10 @@ fn benchmark_resume_search_reports_incremental_timings() {
                 false,
                 SessionStatus::Closed,
             );
-            session.messages_preview = vec![PreviewMessage {
-                role: "user".to_string(),
-                content: format!("benchmark transcript content alpha beta zebra-token-{idx:03}"),
-                tool_calls: Vec::new(),
-                tool_data: None,
-                duration_secs: None,
-                title: None,
-                timestamp: None,
-            }];
+            session.messages_preview = vec![preview_text(
+                "user",
+                format!("benchmark transcript content alpha beta zebra-token-{idx:03}"),
+            )];
             session.search_index = build_search_index(
                 &session.id,
                 &session.short_name,
@@ -1428,24 +1228,11 @@ fn make_session_with_many_turns(id: &str, turns: usize) -> SessionInfo {
     let mut session = make_session(id, id, false, SessionStatus::Closed);
     let mut preview = Vec::new();
     for i in 0..turns {
-        preview.push(PreviewMessage {
-            role: "user".to_string(),
-            content: format!("user prompt number {i}"),
-            tool_calls: Vec::new(),
-            tool_data: None,
-            duration_secs: None,
-            title: None,
-            timestamp: None,
-        });
-        preview.push(PreviewMessage {
-            role: "assistant".to_string(),
-            content: format!("assistant reply number {i}"),
-            tool_calls: Vec::new(),
-            tool_data: None,
-            duration_secs: None,
-            title: None,
-            timestamp: None,
-        });
+        preview.push(preview_text("user", format!("user prompt number {i}")));
+        preview.push(preview_text(
+            "assistant",
+            format!("assistant reply number {i}"),
+        ));
     }
     session.first_user_prompt = preview.first().map(|m| m.content.clone());
     session.messages_preview = preview;
@@ -1489,18 +1276,13 @@ fn buffer_text(picker: &mut SessionPicker, w: u16, h: u16) -> String {
 fn bench_preview_messages(turns: usize, assistant_paragraphs: usize) -> Vec<PreviewMessage> {
     let mut preview = Vec::with_capacity(turns * 2);
     for turn in 0..turns {
-        preview.push(PreviewMessage {
-            role: "user".to_string(),
-            content: format!(
+        preview.push(preview_text(
+            "user",
+            format!(
                 "Prompt {turn}: can you refactor the session picker so that the preview \
                  pane does not rebuild and re-wrap every line on every single frame?"
             ),
-            tool_calls: Vec::new(),
-            tool_data: None,
-            duration_secs: None,
-            title: None,
-            timestamp: None,
-        });
+        ));
 
         let mut body = String::new();
         body.push_str(&format!("## Response {turn}\n\n"));
@@ -1515,15 +1297,7 @@ fn bench_preview_messages(turns: usize, assistant_paragraphs: usize) -> Vec<Prev
             body.push_str("- another bullet with `inline_code` to style\n\n");
         }
         body.push_str("```rust\nlet scroll = self.scroll_offset as usize; // cached?\n```\n");
-        preview.push(PreviewMessage {
-            role: "assistant".to_string(),
-            content: body,
-            tool_calls: Vec::new(),
-            tool_data: None,
-            duration_secs: None,
-            title: None,
-            timestamp: None,
-        });
+        preview.push(preview_text("assistant", body));
     }
     preview
 }
@@ -2492,8 +2266,7 @@ fn test_search_mode_ctrl_j_k_navigate_session_list() {
     );
 }
 
-#[test]
-fn test_search_mode_ctrl_backspace_deletes_word() {
+fn picker_with_typed_query(query: &str) -> SessionPicker {
     let mut picker = SessionPicker::new(vec![make_session(
         "session_a",
         "a",
@@ -2503,11 +2276,17 @@ fn test_search_mode_ctrl_backspace_deletes_word() {
     picker
         .handle_overlay_key(KeyCode::Char('/'), KeyModifiers::empty())
         .unwrap();
-    for c in "hello world".chars() {
+    for c in query.chars() {
         picker
             .handle_overlay_key(KeyCode::Char(c), KeyModifiers::empty())
             .unwrap();
     }
+    picker
+}
+
+#[test]
+fn test_search_mode_ctrl_backspace_deletes_word() {
+    let mut picker = picker_with_typed_query("hello world");
     assert_eq!(picker.search_query, "hello world");
 
     // Ctrl+Backspace deletes the trailing word.
@@ -2536,20 +2315,7 @@ fn test_search_mode_ctrl_backspace_deletes_word() {
 
 #[test]
 fn test_search_mode_ctrl_u_clears_query() {
-    let mut picker = SessionPicker::new(vec![make_session(
-        "session_a",
-        "a",
-        false,
-        SessionStatus::Closed,
-    )]);
-    picker
-        .handle_overlay_key(KeyCode::Char('/'), KeyModifiers::empty())
-        .unwrap();
-    for c in "needle".chars() {
-        picker
-            .handle_overlay_key(KeyCode::Char(c), KeyModifiers::empty())
-            .unwrap();
-    }
+    let mut picker = picker_with_typed_query("needle");
     assert_eq!(picker.search_query, "needle");
     picker
         .handle_overlay_key(KeyCode::Char('u'), KeyModifiers::CONTROL)
@@ -2754,6 +2520,42 @@ fn search_highlights_match_in_preview_and_scrolls_to_it() {
 }
 
 #[test]
+fn preview_search_jumps_to_user_prompt_before_earlier_tool_or_reply_text() {
+    // Earlier assistant text mentions the word first, but the user's own
+    // prompt later in the transcript is where the search must land.
+    let mut session = make_session_with_many_turns("prompt_first", 60);
+    session.messages_preview[1].content = "assistant mentions zorblax early".to_string();
+    let prompt_idx = session
+        .messages_preview
+        .iter()
+        .rposition(|msg| msg.role == "user")
+        .unwrap();
+    session.messages_preview[prompt_idx].content = "please zorblax the router".to_string();
+    let mut picker = SessionPicker::new(vec![session]);
+    picker.focus = PaneFocus::Preview;
+    picker.search_query = "zorblax".to_string();
+    picker.auto_scroll_preview = true;
+    let text = buffer_text(&mut picker, 100, 16);
+    assert!(
+        text.contains("please zorblax the router"),
+        "preview should show the user's prompt, got: {text}"
+    );
+}
+
+#[test]
+fn search_hint_prefers_user_prompt_over_generated_intent() {
+    let mut session = make_session("hint", "hint", false, SessionStatus::Closed);
+    session.user_intention = Some("Generated routing summary".to_string());
+    session.first_user_prompt = Some("fix the routing bug".to_string());
+    let mut picker = SessionPicker::new(vec![session.clone()]);
+    picker.search_query = "routing".to_string();
+    let rows = picker.render_session_item_lines(&session, false);
+    let text: String = rows.iter().map(line_text).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("prompt: fix the routing bug"), "{text}");
+    assert!(!text.contains("intent:"), "{text}");
+}
+
+#[test]
 fn preview_without_search_has_no_highlight_and_scrolls_to_bottom() {
     let session = make_session_with_many_turns("nosrch", 60);
     let mut picker = SessionPicker::new(vec![session]);
@@ -2784,3 +2586,6 @@ mod project_scope;
 
 #[path = "session_picker_tests/onboarding.rs"]
 mod onboarding;
+
+#[path = "session_picker_tests_additional_tests.rs"]
+mod additional_copy_session_identifier_reports_success_and_failure;

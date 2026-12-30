@@ -1,7 +1,12 @@
+#[path = "app_cache_prefix.rs"]
+mod cache_prefix;
+
 #[path = "app/cache_fingerprints.rs"]
 mod cache_fingerprints;
 mod cache_request;
 use cache_fingerprints::*;
+#[path = "app_kv_cache_summary.rs"]
+mod kv_cache_summary;
 
 use super::DisplayMessageRoleExt;
 use super::keybind::{
@@ -39,9 +44,8 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
@@ -57,6 +61,7 @@ pub enum AppRuntimeMode {
 
 mod auth;
 mod auth_account_picker_saved_accounts;
+mod auth_antigravity_cli;
 mod auth_remote;
 mod cache_diagnostics;
 mod catchup;
@@ -80,6 +85,7 @@ mod dictation;
 mod event_wrappers;
 mod handterm_native_scroll;
 pub(crate) mod helpers;
+mod hosted_input;
 mod hotkey_feedback;
 pub(crate) mod idle_animation_repaint;
 mod idle_heap_release;
@@ -87,8 +93,13 @@ mod idle_hibernation;
 mod inline_interactive;
 mod input;
 mod input_help;
+mod jarvis;
+mod jarvis_listen;
+mod jarvis_status;
 mod local;
 mod misc_ui;
+mod session_usage;
+use session_usage::CostState;
 mod model_context;
 mod navigation;
 pub(crate) mod oauth_telemetry;
@@ -97,6 +108,7 @@ pub(crate) mod onboarding_flow;
 mod onboarding_flow_control;
 pub(crate) mod onboarding_graph;
 mod onboarding_repair;
+pub(crate) mod onboarding_serverless;
 mod onboarding_sim;
 mod productivity;
 mod prompt_history;
@@ -104,11 +116,17 @@ mod remote;
 mod remote_header_hint;
 mod remote_notifications;
 mod replay;
+mod serverless_recovery;
+mod serverless_serving;
+mod timed_loop;
+pub use replay::ReplayFacts;
+mod replay_export;
 mod response_output;
 pub(crate) mod run_shell;
 mod runtime_memory;
 mod shortcut_hints;
 mod slash_command_parser;
+mod spinner_ticker;
 mod split_view;
 mod state_ui;
 mod state_ui_input_helpers;
@@ -134,12 +152,15 @@ mod todo_completion;
 mod todos_view;
 mod wake_stats;
 pub(crate) use todos_view::pinned_todos_payload_for_session;
+pub(super) mod client_observation;
+mod experience;
 mod tui_lifecycle;
 mod tui_lifecycle_runtime;
 mod tui_state;
 mod turn;
 mod turn_memory;
 mod turn_notify;
+mod turn_timing;
 mod ui_prefs;
 
 pub(crate) use self::state_ui_storage::compact_display_messages_for_storage;
@@ -155,7 +176,7 @@ pub(crate) fn has_safe_slash_command_token(input: &str) -> bool {
 pub(crate) const COMMAND_SUGGESTION_VISIBLE_LIMIT: usize = 8;
 
 fn active_runtime_provider_key() -> Option<String> {
-    std::env::var("JCODE_RUNTIME_PROVIDER")
+    jcode_env::var("JCODE_RUNTIME_PROVIDER")
         .ok()
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty())
@@ -163,6 +184,7 @@ fn active_runtime_provider_key() -> Option<String> {
 
 #[derive(Debug, Clone)]
 struct PendingRemoteMessage {
+    jarvis_voice: bool,
     content: String,
     images: Vec<(String, String)>,
     is_system: bool,
@@ -210,6 +232,7 @@ struct PendingRemoteRewindNotice {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui::app) struct KvCacheRequestSignature {
+    wire: crate::kv_cache_monitor::RequestWire,
     pub(in crate::tui::app) system_static_hash: u64,
     pub(in crate::tui::app) tools_hash: u64,
     pub(in crate::tui::app) messages_hash: u64,
@@ -349,6 +372,7 @@ struct ModelPickerBuildContext {
     current_provider: String,
     remote_provider_name: Option<String>,
     current_api_method: Option<String>,
+    serverless_account_key: Option<String>,
     current_effort: Option<String>,
     recent_authenticated_provider: Option<String>,
 }
@@ -367,6 +391,7 @@ struct ModelPickerCacheSignature {
     is_remote: bool,
     provider_name: String,
     current_model: String,
+    serverless_account_key: Option<String>,
     config_default_model: Option<String>,
     config_default_provider: Option<String>,
     reasoning_effort: Option<String>,
@@ -407,6 +432,14 @@ struct PendingProviderFailover {
     remote_resend: Option<FallbackResendPayload>,
 }
 
+#[derive(Debug, Clone)]
+struct AutomaticFailoverAttempt {
+    /// A quota failure exhausts a login, not just one of its models. The
+    /// first failed account is not itself a target and must be remembered too.
+    exhausted_account: Option<String>,
+    target: String,
+}
+
 /// An interactive "switch to the next best model/method and resend" offer shown
 /// after a provider turn error (auth failure, broken API key, rate limit, etc.).
 ///
@@ -436,7 +469,7 @@ struct FallbackResendPayload {
     retry_attempts: u8,
     /// Expanded message content that was sent to the server.
     content: String,
-    /// Inline image attachments that accompanied the message.
+    /// Image and video attachments that accompanied the message.
     images: Vec<(String, String)>,
     /// Whether the failed send was a system continuation (poke/reminder).
     is_system: bool,
@@ -559,27 +592,10 @@ pub(super) fn reload_persisted_background_tasks_note(session_id: &str) -> String
     crate::tool::selfdev::persisted_background_tasks_note(session_id)
 }
 
-#[derive(Clone, Default)]
-pub struct CopyBadgeUiState {
-    pub alt_active: bool,
-    pub shift_active: bool,
-    pub alt_pulse_until: Option<Instant>,
-    pub shift_pulse_until: Option<Instant>,
-    pub key_active: Option<(char, Instant)>,
-    pub copied_feedback: Option<CopyBadgeFeedback>,
-    pub expand_feedback_until: Option<Instant>,
-    pub expand_feedback_line: Option<usize>,
-}
-
-#[derive(Clone)]
-pub struct CopyBadgeFeedback {
-    pub key: char,
-    pub success: bool,
-    pub expires_at: Instant,
-}
-
 #[path = "app/copy_badge_state.rs"]
 mod copy_badge_state;
+pub use copy_badge_state::{CopyBadgeFeedback, CopyBadgeUiState};
+
 /// Result from running the TUI
 #[derive(Debug, Default)]
 pub struct RunResult {
@@ -591,6 +607,8 @@ pub struct RunResult {
     pub update_session: Option<String>,
     /// Session ID to restart (exec into current binary, no build)
     pub restart_session: Option<String>,
+    /// Resume the same saved conversation on the local daemon, not its serverless socket.
+    pub restart_local_session: Option<String>,
     /// Idle hibernation exited the client: wait for a key, then resume this session
     pub hibernate_session: Option<String>,
     /// After `/cloud` or `/local`: exec into the session at its new location.
@@ -799,6 +817,8 @@ struct TokenAccounting {
     // Total session KV cache usage for turns where the provider reported cache telemetry.
     total_cache_reported_input_tokens: u64,
     total_cache_prompt_tokens: u64,
+    /// The subtotal includes a lower bound, not a valid hit-rate denominator.
+    cache_prompt_incomplete: bool,
     total_cache_read_tokens: u64,
     total_cache_creation_tokens: u64,
     total_cache_optimal_input_tokens: u64,
@@ -827,6 +847,8 @@ struct KvCacheState {
     kv_cache_turn_number: Option<usize>,
     kv_cache_turn_call_index: u16,
     kv_cache_miss_samples: Vec<KvCacheMissSample>,
+    /// Learned normal tail gap for implicit-cache providers.
+    kv_cache_tail: crate::kv_cache_monitor::TailGapModel,
     /// Baseline completion time the cold-cache warning was last pushed for.
     ///
     /// The warning fires at most once per cache write: the idle tick warns as
@@ -848,14 +870,38 @@ enum ColdCacheWarningTrigger {
     RequestStart,
 }
 
-/// Live streaming/turn progress: streamed text, per-turn token counts, and the
-/// tokens-per-second tracking state.
-///
-/// Grouped out of [`App`]. These fields are reset/updated as a unit each turn,
-/// so keeping them together clarifies the streaming lifecycle.
+impl StreamingProgress {
+    fn text_hash(&self) -> u64 {
+        if let Some(hash) = self.streaming_text_hash.get() {
+            return hash;
+        }
+        let hash = super::ui::hash_text_for_cache(&self.streaming_text);
+        self.streaming_text_hash.set(Some(hash));
+        #[cfg(test)]
+        {
+            let (calls, bytes) = self.streaming_hash_work.get();
+            self.streaming_hash_work
+                .set((calls + 1, bytes + self.streaming_text.len()));
+        }
+        hash
+    }
+
+    /// Invalidate before mutable access, including take, split_off and replacement.
+    fn streaming_text_mut(&mut self) -> &mut String {
+        self.streaming_text_hash.set(None);
+        &mut self.streaming_text
+    }
+}
+
+/// Live streaming/turn progress, grouped because these fields reset together.
 #[derive(Clone, Debug, Default)]
 struct StreamingProgress {
     streaming_text: String,
+    /// Content hash reused between frames. All production writes to the text
+    /// must go through `streaming_text_mut`, including reasoning tail edits.
+    streaming_text_hash: std::cell::Cell<Option<u64>>,
+    #[cfg(test)]
+    streaming_hash_work: std::cell::Cell<(usize, usize)>,
     response_output: response_output::ResponseOutput,
     // Live token usage (per turn)
     streaming_input_tokens: u64,
@@ -885,10 +931,9 @@ struct StreamingProgress {
     /// This is enabled while an API call has generated model output, and can stay enabled
     /// briefly after generation ends so late final usage snapshots still count.
     streaming_tps_collect_output: bool,
-    /// Accumulated output tokens across all API calls in a turn.
-    ///
-    /// Providers may emit repeated cumulative usage snapshots for a single API call,
-    /// so we accumulate per-call deltas to avoid double counting.
+    /// The turn clock cannot measure a mirror's last response in isolation.
+    streaming_tps_incomplete: bool,
+    /// Output in completed calls plus this call's latest visible snapshot.
     streaming_total_output_tokens: u64,
     /// Latest provider output-token snapshot used for TPS display.
     ///
@@ -898,24 +943,6 @@ struct StreamingProgress {
     streaming_tps_observed_output_tokens: u64,
     /// Streaming-only elapsed time corresponding to streaming_tps_observed_output_tokens.
     streaming_tps_observed_elapsed: Duration,
-}
-
-/// Accumulated session cost and cached per-model pricing.
-///
-/// Grouped out of [`App`]. `total_cost` accrues across the session; the cached
-/// price fields memoize the active model's pricing so they are re-resolved only
-/// when `cached_price_model` no longer matches the current model.
-#[derive(Clone, Debug, Default)]
-struct CostState {
-    // Total cost in USD (for API-key providers)
-    total_cost: f32,
-    // Cached pricing (input $/1M tokens, output $/1M tokens)
-    cached_prompt_price: Option<f32>,
-    cached_completion_price: Option<f32>,
-    // Cached cache-read pricing ($/1M tokens), when known for the active model.
-    cached_cache_read_price: Option<f32>,
-    // Model the cached_*_price values were resolved for, so we re-resolve on switch.
-    cached_price_model: Option<String>,
 }
 
 /// State for an in-progress OAuth/API-key login flow triggered by `/login`.
@@ -979,12 +1006,17 @@ pub struct App {
     should_quit: bool,
     // Message queueing
     queued_messages: Vec<String>,
+    queued_images: Vec<(String, String)>,
     /// Slash (`/...`) and shell (`!...`) commands queued with Ctrl+Enter while
     /// a turn was running. They run as real commands once the turn ends.
     queued_commands: Vec<String>,
+    // Each command runs as an independent prompt with its own marker indices.
+    queued_command_attachments: Vec<Vec<(String, String)>>,
     hidden_queued_system_messages: Vec<String>,
     // Upstream provider (e.g., which provider OpenRouter routed to)
     upstream_provider: Option<String>,
+    // Display-only inference facts. Never write these back to the selection.
+    serving_route: Option<serverless_serving::ServingRoute>,
     // Active stream connection type (websocket/https/etc.)
     connection_type: Option<String>,
     // Provider-supplied human-readable transport detail for the current stream
@@ -1005,6 +1037,8 @@ pub struct App {
     context_revision: u64,
     // Track last streaming activity for "stale" detection
     last_stream_activity: Option<Instant>,
+    // Wall-clock time when the last assistant response was completed/pushed
+    last_response_at: Option<std::time::SystemTime>,
     // When the user last pressed a key, mouse-scrolled, or pasted.
     //
     // Distinct from `last_stream_activity`, which tracks *provider* output: a
@@ -1047,9 +1081,9 @@ pub struct App {
     // Batch progress (shown during batch tool execution)
     batch_progress: Option<crate::bus::BatchProgress>,
     processing_started: Option<Instant>,
-    // User-visible turn timer. Preserved across synthetic auto-poke follow-ups so elapsed time
-    // reflects the original user turn rather than only the latest poke resend.
+    // Start of the current live segment, retained across transport recovery.
     visible_turn_started: Option<Instant>,
+    poke_timing: turn_timing::PokeTiming,
     // When the last API response completed (for cache TTL tracking)
     last_api_completed: Option<Instant>,
     // Provider/model that produced the last completed API response. A warm cache is only
@@ -1089,9 +1123,8 @@ pub struct App {
     /// Todo state at the final-response handoff. Unchanged finished work must
     /// not re-enter quality gates on later turn-end or timer callbacks.
     final_response_todo_fingerprint: Option<String>,
-    /// Last incomplete state and its bounded automatic continuation budget.
-    last_auto_poke_fingerprint: Option<String>,
-    auto_poke_attempts: u8,
+    /// Open work for which another attached window owns continuation.
+    peer_poke_fingerprint: Option<String>,
     /// Set when the current turn ended with a provider guardrail/refusal stop
     /// (ServerEvent::ProviderGuardrail). Consumed by the Done handler to
     /// update `consecutive_guardrail_stops`.
@@ -1103,12 +1136,21 @@ pub struct App {
     /// every ~7s until manually interrupted).
     consecutive_guardrail_stops: u8,
     // When armed by /overnight, automatically continue guarded follow-up turns until wake/wrap.
+    timed_loop: Option<timed_loop::TimedLoop>,
     overnight_auto_poke: Option<OvernightAutoPokeState>,
     // Pending cross-provider resend after a failover warning/countdown.
     pending_provider_failover: Option<PendingProviderFailover>,
+    /// Selection at dispatch, only for quota errors before the first inference.
+    hosted_failover_source: Option<serverless_serving::Account>,
+    /// Automatic targets attempted for the logical user turn, including held
+    /// resends. Never reset this merely because a retry starts a new API call.
+    automatic_failover_targets: Vec<AutomaticFailoverAttempt>,
+    automatic_failover_stopped: bool,
     // Interactive "switch to next best model/method and resend" offer surfaced
     // after a provider turn error; accepted with a keypress.
     pending_fallback_offer: Option<PendingFallbackOffer>,
+    // F2 is scoped to one failed request. Never mix it into the reload or user queues.
+    local_resume: Option<serverless_recovery::LocalResume>,
     // Remote sessions: the failed turn payload staged by an accepted fallback
     // offer, dispatched once the server confirms the route switch.
     pending_fallback_resend: Option<FallbackResendPayload>,
@@ -1190,6 +1232,7 @@ pub struct App {
     pending_background_client_reload: Option<(String, crate::bus::ClientMaintenanceAction)>,
     // Restart: if set, exec into current binary with this session ID (no build)
     restart_requested: Option<String>,
+    restart_local_requested: Option<String>,
     // Exit-mode idle hibernation: quit and leave a waiter that resumes this session
     hibernate_exit_requested: Option<String>,
     // `/cloud` or `/local` finished: reattach at the new location on quit.
@@ -1208,8 +1251,16 @@ pub struct App {
     cloud_recovery_auto_attempted: std::collections::HashSet<(String, String)>,
     // Pasted content storage (displayed as placeholders, expanded on submit)
     pasted_contents: Vec<String>,
-    // Pending pasted images (media_type, base64_data) attached to next message
+    // One target per async paste, until the UI consumes its bus result.
+    pending_clipboard_pastes: Vec<String>,
+    // Image/video attachments use the same (media_type, base64_data) wire list.
     pending_images: Vec<(String, String)>,
+    // Payloads whose `[image N]` or `[video N]` marker left the composer, keyed by
+    // slot index, so restoring the marker (Ctrl+Z after Esc) reattaches them.
+    detached_images: std::collections::HashMap<usize, (String, String)>,
+    // Expanded prompt history (Alt+E) backfill: (transcript rows when the last
+    // older-history load was requested, loads requested since the toggle).
+    prompt_history_backfill: (Option<usize>, u8),
     // One-shot flag: the next submitted prompt is routed to a new headed session.
     route_next_prompt_to_new_session: bool,
     // Restore-time flag: auto-submit restored input after startup.
@@ -1261,10 +1312,6 @@ pub struct App {
     /// to target the agent repair brief (`jcode auth-test --provider X`). `None`
     /// when unknown.
     onboarding_import_failed_provider: Option<String>,
-    /// Whether the user explicitly committed a choice on the onboarding
-    /// "Telemetry settings" page. When true, the post-login default write is
-    /// skipped so it cannot clobber an explicit "send everything" opt-in.
-    onboarding_telemetry_choice_made: bool,
     /// Pending first-run model-validation request for the new-session screen.
     /// In remote/client mode the live default model is reported by the server
     /// asynchronously, so we record that a validation is wanted and let the
@@ -1298,6 +1345,8 @@ pub struct App {
     remote_client_instance_id: String,
     remote_provider_name: Option<String>,
     remote_provider_model: Option<String>,
+    /// Saved-session facts supplied alongside an offline replay file.
+    replay_facts: Option<replay::ReplayFacts>,
     /// Monotonic counter bumped each time the server pushes a fresh remote model
     /// catalog snapshot (`AvailableModelsUpdated`). The onboarding readiness
     /// validation uses this to wait for the post-login catalog refresh to land
@@ -1311,6 +1360,8 @@ pub struct App {
     /// subscription vs cost-based usage display for remote sessions without
     /// re-deriving it from the provider name.
     remote_resolved_credential: Option<jcode_provider_core::ResolvedCredential>,
+    /// A hosted inference confirmed this identity, not just a route preference.
+    remote_serverless_account_confirmed: bool,
     remote_provider_oauth_email: Option<crate::protocol::ProviderOAuthEmail>,
     /// Daemon-selected saved account identity, independent of telemetry/email sharing.
     remote_provider_oauth_account_label: Option<String>,
@@ -1325,6 +1376,11 @@ pub struct App {
     /// the conversation appears without waiting for the server's History.
     /// Send GetModelCatalog once bootstrap History has arrived.
     model_catalog_after_history: bool,
+    /// CLI-requested `--provider`/`--model` spec to apply once after connecting
+    /// to an already-running shared server.
+    pending_initial_model_spec: Option<String>,
+    experience: experience::Survey,
+    observation: client_observation::Observation,
     pending_startup_transcript: Option<std::sync::mpsc::Receiver<StartupTranscript>>,
     /// Fingerprint of the locally rendered startup transcript, delivered by
     /// the startup transcript thread before display conversion so the
@@ -1417,9 +1473,11 @@ pub struct App {
     tool_result_ids: HashSet<String>,
     // Number of provider messages already indexed for missing tool-output repair
     tool_output_scan_index: usize,
-    // Current session ID (from server in remote mode)
     remote_session_id: Option<String>,
+    accept_startup_pastes: bool,
     cloud_environment: cloud_environment::CloudEnvironment,
+    jarvis_speech: Option<jcode_voice::speech::SpeechPlayer>,
+    jarvis_listener: jarvis_listen::AlwaysListening,
     // All sessions on the server (remote mode only)
     remote_sessions: Vec<String>,
     remote_side_pane_images: Vec<crate::session::RenderedImage>,
@@ -1434,6 +1492,9 @@ pub struct App {
     /// When each swarm agent last sent us a notification, keyed by sender, so
     /// notifications can show time since that agent's previous message.
     swarm_last_message_at: std::collections::HashMap<String, std::time::Instant>,
+    /// Transcript index and contents of the newest file-activity row, so
+    /// consecutive peer edits stack into it instead of adding rows.
+    file_activity_stack: Option<(usize, Vec<remote_notifications::FileActivityEdit>)>,
     // Latest swarm plan snapshot (local or remote server event stream)
     swarm_plan_items: Vec<crate::plan::PlanItem>,
     swarm_plan_version: Option<u64>,
@@ -1456,8 +1517,10 @@ pub struct App {
     autoreview_enabled: bool,
     // Automatic end-of-turn judge toggle for this session
     autojudge_enabled: bool,
-    // Last requested `/improve` mode for this session.
+    // Last requested `/improve` or `/refactor` mode for this session.
     improve_mode: Option<ImproveMode>,
+    // Persist a submitted loop-mode change at this session's turn boundary.
+    pending_improve_mode_session: Option<String>,
     // Suppress duplicate memory injection messages for near-identical prompts.
     last_injected_memory_signature: Option<(String, Instant)>,
     // Swarm feature toggle for this session
@@ -1528,7 +1591,14 @@ pub struct App {
     /// Remote todo snapshot paired with its owning session. Never read SSH
     /// session IDs from laptop-local todo storage.
     remote_todos_payload: Option<(String, String)>,
+    remote_todos_cache: std::cell::RefCell<Option<todos_view::remote_cache::RemoteTodoCache>>,
     remote_todos_requested_at: Option<Instant>,
+    /// The connected server sends a todo snapshot on every change, so no
+    /// periodic poll is needed. Learned from the snapshots themselves and
+    /// cleared on reconnect, since the next server may be an older build.
+    remote_todos_pushed: bool,
+    /// Session with an active hosted lane. Keep redraw scheduling O(1).
+    live_todo_worker_session: Option<String>,
     /// Hash of the todo payload rendered into the inline chat todo card, used
     /// to keep the card live-updating while it stays in the transcript.
     todo_card_rendered_hash: u64,
@@ -1540,6 +1610,8 @@ pub struct App {
     /// they are allowed to be unread until it does.
     #[allow(dead_code)]
     pinned_todos_payload: Option<String>,
+    /// Lane bottleneck summary for the top of the pinned todo band.
+    pinned_plan_balance_row: Option<String>,
     /// Hash of the todo payload behind `pinned_todos_payload`, used to skip
     /// re-serializing when nothing changed between ticks.
     #[allow(dead_code)]
@@ -1553,6 +1625,8 @@ pub struct App {
     background_task_rows: Vec<crate::tui::BackgroundTaskRow>,
     /// Asynchronous, bounded queries of justrust's public live-status API.
     justrust_status: crate::tui::justrust_status::Poller,
+    /// Tracks synchronous tool waiting vs thinking/editing time for the session.
+    sync_wait_ratio: crate::tui::sync_wait_ratio::Tracker,
     last_side_panel_refresh: Option<Instant>,
     // Most recently persisted focus target for dictation routing.
     last_client_focus_recorded_at: Option<Instant>,
@@ -1616,6 +1690,10 @@ pub struct App {
     // default effort (low by default) and silently runs the newly selected
     // model at the wrong effort (issue #427).
     pending_reasoning_effort: Option<String>,
+    // Companion SetReasoningEffort forwarded right after a model-picker switch:
+    // suppress the separate "✓ Reasoning effort → ..." transcript line since
+    // the model switch already confirmed the selection.
+    suppress_next_reasoning_effort_message: bool,
     // Remote SetModel has been sent but ModelChanged has not arrived yet. User
     // prompts submitted in this window are held so the first request cannot race
     // the model switch and use stale provider/model state.
@@ -1683,7 +1761,11 @@ pub struct App {
     // Scroll bookmark: stashed scroll position for quick teleport back
     scroll_bookmark: Option<usize>,
     // Stashed input: saved via Ctrl+S for later retrieval
-    stashed_input: Option<(String, usize)>,
+    stashed_input: Option<input::ComposerDraft>,
+    // Only explicit recall can move an unconfirmed hosted send into the composer.
+    hosted_drafts: Vec<hosted_input::Draft>,
+    // A reload snapshot can precede the first authoritative provider label.
+    reload_input_unclassified: bool,
     // Undo history for in-progress input editing (Ctrl+Z)
     input_undo_stack: Vec<(String, usize)>,
     input_typing_undo: Option<(Instant, usize)>,
@@ -1722,10 +1804,12 @@ pub struct App {
     active_experimental_feature_notice: Option<String>,
     // Message to interleave during processing (set via Ctrl+Enter in queue mode)
     interleave_message: Option<String>,
-    // Image attachments associated with the staged interleave message.
+    // Attachments associated with the staged interleave message.
     interleave_images: Vec<(String, String)>,
     // Message sent as soft interrupt but not yet injected (shown in queue preview until injected)
     pending_soft_interrupts: Vec<String>,
+    // Key by request ID, since distinct videos can have identical marker text.
+    pending_soft_interrupt_images: Vec<(u64, Vec<(String, String)>)>,
     // Soft interrupts written to the socket but not yet acknowledged by the server.
     pending_soft_interrupt_requests: Vec<(u64, String)>,
     // Every soft interrupt still shown as pending, by request id. Unlike the
@@ -1778,6 +1862,10 @@ pub struct App {
     // CPU animating screens nobody is looking at. Defaults to true because not
     // every terminal reports focus events.
     client_focused: bool,
+    // Whether a focus report or an input event has confirmed `client_focused`
+    // since this process started. Until then focus is only presumed; see
+    // `expire_presumed_focus`.
+    client_focus_confirmed: bool,
     // Optional client runtime memory logger for low-overhead attribution journaling.
     runtime_memory_log: Option<RuntimeMemoryLogController>,
     // Once-per-idle-period retained-heap trim state (see idle_heap_release.rs).
@@ -1800,6 +1888,9 @@ pub struct App {
     // input box if the turn fails (e.g. "token refresh needed") so the user does not
     // lose what they typed and can resend after recovering.
     last_submitted_input: Option<String>,
+    // Prompt restored after a turn error, withdrawn if the server later resumes
+    // that turn (e.g. after a reload) so it does not linger in the input line.
+    restored_failed_input: Option<String>,
     // Store reload info to pass to agent after reconnection (remote mode)
     reload_info: Vec<String>,
     // Debug trace for scripted testing
@@ -1878,54 +1969,8 @@ pub struct App {
     persisted_prompt_history: Option<Vec<String>>,
 }
 
-/// Inert provider used by runtime modes whose output is supplied by another source.
-///
-/// Remote clients render server events. Replay renders recorded events. Neither mode may call a
-/// live provider from the TUI process.
-struct InertRuntimeProvider {
-    runtime_mode: AppRuntimeMode,
-}
-
-impl InertRuntimeProvider {
-    fn new(runtime_mode: AppRuntimeMode) -> Self {
-        Self { runtime_mode }
-    }
-
-    fn provider_label(&self) -> &'static str {
-        match self.runtime_mode {
-            AppRuntimeMode::RemoteClient => "remote",
-            AppRuntimeMode::Replay => "replay",
-            AppRuntimeMode::TestHarness => "test-harness",
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl Provider for InertRuntimeProvider {
-    fn name(&self) -> &str {
-        self.provider_label()
-    }
-    fn model(&self) -> String {
-        "unknown".to_string()
-    }
-
-    async fn complete(
-        &self,
-        _messages: &[Message],
-        _tools: &[crate::message::ToolDefinition],
-        _system: &str,
-        _session_id: Option<&str>,
-    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<StreamEvent>> + Send>>> {
-        Err(anyhow::anyhow!(
-            "{} runtime does not allow live provider completion from the TUI",
-            self.provider_label()
-        ))
-    }
-
-    fn fork(&self) -> Arc<dyn Provider> {
-        Arc::new(InertRuntimeProvider::new(self.runtime_mode))
-    }
-}
+mod inert_provider;
+use inert_provider::InertRuntimeProvider;
 
 impl App {
     const AUTO_RETRY_BASE_DELAY_SECS: u64 = 2;
@@ -1953,6 +1998,7 @@ impl App {
     const INPUT_UNDO_LIMIT: usize = 128;
     const CLIENT_FOCUS_RECORD_DEBOUNCE: Duration = Duration::from_secs(2);
     const KV_CACHE_OPTIMAL_OK_PCT: u8 = 85;
+    #[cfg(test)]
     fn kv_cache_min_missed_tokens(provider: &str) -> u64 {
         crate::kv_cache_monitor::min_missed_tokens_for_provider(provider)
     }
@@ -1981,27 +2027,36 @@ impl App {
         }
 
         let baseline = self.kv_cache_baseline_for_current_session();
-        let baseline_messages_prefix_matches = baseline
-            .as_ref()
-            .and_then(|baseline| baseline.signature.as_ref())
-            .map(|previous| Self::kv_cache_signatures_prefix_match(&signature, previous));
         self.maybe_push_cold_cache_warning(
             turn_number,
             self.kv_cache.kv_cache_turn_call_index,
             baseline.as_ref(),
         );
         self.pause_streaming_tps(false);
-        self.kv_cache.current_api_usage_recorded = false;
         self.mark_stream_usage_call_boundary();
+        let ttl = crate::tui::cache_ttl_for_provider_model(
+            &self.kv_cache_provider_name(),
+            Some(&self.kv_cache_provider_model()),
+        );
+        self.stage_remote_cache_request(signature, ttl, baseline);
+    }
+
+    fn stage_remote_cache_request(
+        &mut self,
+        signature: KvCacheRequestSignature,
+        cache_ttl_secs: Option<u64>,
+        baseline: Option<KvCacheBaseline>,
+    ) {
+        let baseline_messages_prefix_matches = baseline
+            .as_ref()
+            .and_then(|baseline| baseline.signature.as_ref())
+            .map(|previous| Self::kv_cache_signatures_prefix_match(&signature, previous));
         self.kv_cache.pending_kv_cache_request = Some(PendingKvCacheRequest {
             started_at: Some(Instant::now()),
             utc_day: crate::kv_cache_monitor::utc_day_now(),
-            turn_number,
+            turn_number: self.kv_cache.kv_cache_turn_number.unwrap_or(1),
             call_index: self.kv_cache.kv_cache_turn_call_index,
-            cache_ttl_secs: crate::tui::cache_ttl_for_provider_model(
-                &self.kv_cache_provider_name(),
-                Some(&self.kv_cache_provider_model()),
-            ),
+            cache_ttl_secs,
             provider: self.kv_cache_provider_name(),
             model: self.kv_cache_provider_model(),
             upstream_provider: self.upstream_provider.clone(),
@@ -2165,7 +2220,10 @@ impl App {
         // A request boundary intentionally retains the last context counters
         // until fresh usage arrives. Cancellation before that first report
         // must not bill or compare those previous-request counters again.
-        if self.streaming.streaming_usage_call_reset_pending {
+        if self.streaming.streaming_usage_call_reset_pending
+            || self.streaming.streaming_context_stale
+            || self.cost.remote_call.prompt_invalidated
+        {
             return false;
         }
         let has_cache_telemetry = self.streaming.streaming_cache_read_tokens.is_some()
@@ -2183,18 +2241,8 @@ impl App {
         let optimal_input_tokens = self.token_accounting.cache_next_optimal_input_tokens;
         // Context size includes the uncached tail, but the next cache-read
         // expectation must stop at the boundary actually read or written.
-        let effective_prompt_tokens = crate::tui::info_widget::effective_prompt_tokens(
-            &self.kv_cache_provider_name(),
-            self.streaming.streaming_input_tokens,
-            self.streaming.streaming_cache_read_tokens.unwrap_or(0),
-            self.streaming.streaming_cache_creation_tokens.unwrap_or(0),
-        );
-        let reusable_tokens = crate::compaction::reusable_cache_tokens_from_usage(
-            &self.kv_cache_provider_name(),
-            self.streaming.streaming_input_tokens,
-            self.streaming.streaming_cache_read_tokens,
-            self.streaming.streaming_cache_creation_tokens,
-        );
+        let effective_prompt_tokens = self.stream_prompt_tokens();
+        let reusable_tokens = self.stream_reusable_tokens();
         self.token_accounting.cache_next_optimal_input_tokens = Some(reusable_tokens);
 
         let request = self
@@ -2208,57 +2256,9 @@ impl App {
 
         let baseline_session_id = self.kv_cache_session_id();
 
-        if !has_cache_telemetry {
-            self.log_kv_cache_usage_summary(
-                &request,
-                optimal_input_tokens,
-                effective_prompt_tokens,
-            );
-            self.kv_cache.kv_cache_baseline = Some(KvCacheBaseline {
-                session_id: baseline_session_id,
-                cache_generation: request.cache_generation,
-                input_tokens: self.streaming.streaming_input_tokens,
-                completed_at: Instant::now(),
-                utc_day: request.utc_day,
-                cache_ttl_secs: request.cache_ttl_secs,
-                provider: request.provider,
-                model: request.model,
-                upstream_provider: request.upstream_provider,
-                account: request.account,
-                signature: request.signature,
-            });
-            return true;
+        if has_cache_telemetry {
+            self.add_cache_counters(Some(effective_prompt_tokens), optimal_input_tokens);
         }
-
-        self.token_accounting.total_cache_prompt_tokens = self
-            .token_accounting
-            .total_cache_prompt_tokens
-            .saturating_add(effective_prompt_tokens);
-        self.token_accounting.last_cache_prompt_tokens = Some(effective_prompt_tokens);
-        self.token_accounting.total_cache_reported_input_tokens = self
-            .token_accounting
-            .total_cache_reported_input_tokens
-            .saturating_add(self.streaming.streaming_input_tokens);
-        if let Some(optimal) = optimal_input_tokens {
-            self.token_accounting.total_cache_optimal_input_tokens = self
-                .token_accounting
-                .total_cache_optimal_input_tokens
-                .saturating_add(optimal);
-        }
-        self.token_accounting.total_cache_read_tokens = self
-            .token_accounting
-            .total_cache_read_tokens
-            .saturating_add(self.streaming.streaming_cache_read_tokens.unwrap_or(0));
-        self.token_accounting.total_cache_creation_tokens = self
-            .token_accounting
-            .total_cache_creation_tokens
-            .saturating_add(self.streaming.streaming_cache_creation_tokens.unwrap_or(0));
-        self.token_accounting.last_cache_reported_input_tokens =
-            Some(self.streaming.streaming_input_tokens);
-        self.token_accounting.last_cache_read_tokens = self.streaming.streaming_cache_read_tokens;
-        self.token_accounting.last_cache_creation_tokens =
-            self.streaming.streaming_cache_creation_tokens;
-        self.token_accounting.last_cache_optimal_input_tokens = optimal_input_tokens;
 
         self.log_kv_cache_usage_summary(&request, optimal_input_tokens, effective_prompt_tokens);
 
@@ -2276,197 +2276,6 @@ impl App {
             signature: request.signature,
         });
         true
-    }
-
-    fn log_kv_cache_usage_summary(
-        &self,
-        request: &PendingKvCacheRequest,
-        optimal_input_tokens: Option<u64>,
-        prompt_tokens: u64,
-    ) {
-        let input_tokens = self.streaming.streaming_input_tokens;
-        let read_tokens = self.streaming.streaming_cache_read_tokens.unwrap_or(0);
-        let creation_tokens = self.streaming.streaming_cache_creation_tokens.unwrap_or(0);
-        let read_pct = ratio_pct(read_tokens, prompt_tokens);
-        let creation_pct = ratio_pct(creation_tokens, prompt_tokens);
-        let optimal_read_pct = optimal_input_tokens.map(|optimal| ratio_pct(read_tokens, optimal));
-        let session_read_pct = ratio_pct(
-            self.token_accounting.total_cache_read_tokens,
-            self.token_accounting.total_cache_prompt_tokens,
-        );
-        let session_optimal_read_pct = if self.token_accounting.total_cache_optimal_input_tokens > 0
-        {
-            Some(ratio_pct(
-                self.token_accounting.total_cache_read_tokens,
-                self.token_accounting.total_cache_optimal_input_tokens,
-            ))
-        } else {
-            None
-        };
-        let miss = self
-            .kv_cache
-            .kv_cache_miss_samples
-            .last()
-            .filter(|sample| {
-                sample.turn_number == request.turn_number && sample.call_index == request.call_index
-            })
-            .map(|sample| {
-                format!(
-                    "{}:{}",
-                    sample.missed_tokens,
-                    sample.reason.label().replace(' ', "_")
-                )
-            })
-            .unwrap_or_else(|| {
-                if request.baseline.is_none() {
-                    "warmup:no_baseline".to_string()
-                } else {
-                    "none".to_string()
-                }
-            });
-        let baseline_age_secs = request
-            .baseline
-            .as_ref()
-            .map(|baseline| baseline.completed_at.elapsed().as_secs());
-        let baseline_input_tokens = request
-            .baseline
-            .as_ref()
-            .map(|baseline| baseline.input_tokens);
-        let missed_tokens =
-            baseline_input_tokens.map(|baseline| baseline.saturating_sub(read_tokens));
-        let ttl_secs = request
-            .baseline
-            .as_ref()
-            .and_then(|baseline| baseline.cache_ttl_secs);
-        let ttl_remaining_secs = ttl_secs
-            .zip(baseline_age_secs)
-            .map(|(ttl, age)| ttl.saturating_sub(age));
-        let current_signature = request.signature.as_ref();
-        let baseline_signature = request
-            .baseline
-            .as_ref()
-            .and_then(|baseline| baseline.signature.as_ref());
-        let system_static_hash_changed = current_signature
-            .zip(baseline_signature)
-            .map(|(current, baseline)| current.system_static_hash != baseline.system_static_hash);
-        let tools_hash_changed = current_signature
-            .zip(baseline_signature)
-            .map(|(current, baseline)| current.tools_hash != baseline.tools_hash);
-        let message_full_hash_changed = current_signature
-            .zip(baseline_signature)
-            .map(|(current, baseline)| current.messages_hash != baseline.messages_hash);
-        let message_prefix_changed = request
-            .baseline_messages_prefix_matches
-            .map(|matches| !matches);
-        let common_prefix_messages = current_signature
-            .zip(baseline_signature)
-            .map(|(current, baseline)| Self::kv_cache_common_prefix_messages(current, baseline));
-        let first_changed_message_index = common_prefix_messages
-            .zip(baseline_signature.map(|signature| signature.message_count))
-            .and_then(|(common, baseline_count)| (common < baseline_count).then_some(common));
-        let dynamic_hash_changed = current_signature
-            .zip(baseline_signature)
-            .map(|(current, baseline)| current.ephemeral_hash != baseline.ephemeral_hash);
-        let current_message_count = current_signature.map(|signature| signature.message_count);
-        let baseline_message_count = baseline_signature.map(|signature| signature.message_count);
-        let current_tool_count = current_signature.map(|signature| signature.tool_count);
-        let baseline_tool_count = baseline_signature.map(|signature| signature.tool_count);
-        let current_system_chars = current_signature.map(|signature| signature.system_static_chars);
-        let baseline_system_chars =
-            baseline_signature.map(|signature| signature.system_static_chars);
-        let current_tools_json_chars =
-            current_signature.map(|signature| signature.tools_json_chars);
-        let baseline_tools_json_chars =
-            baseline_signature.map(|signature| signature.tools_json_chars);
-        let current_messages_json_chars =
-            current_signature.map(|signature| signature.messages_json_chars);
-        let baseline_messages_json_chars =
-            baseline_signature.map(|signature| signature.messages_json_chars);
-        let current_ephemeral_chars = current_signature.map(|signature| signature.ephemeral_chars);
-        let baseline_ephemeral_chars =
-            baseline_signature.map(|signature| signature.ephemeral_chars);
-        let current_ephemeral_message_count =
-            current_signature.map(|signature| signature.ephemeral_message_count);
-        let baseline_ephemeral_message_count =
-            baseline_signature.map(|signature| signature.ephemeral_message_count);
-        let current_hashes_present = current_signature
-            .map(|signature| !signature.message_hashes.is_empty())
-            .unwrap_or(false);
-        let baseline_hashes_present = baseline_signature
-            .map(|signature| !signature.message_hashes.is_empty())
-            .unwrap_or(false);
-
-        crate::logging::info(&format!(
-            "KV_CACHE_USAGE: turn={} call={} provider={} label={} upstream={:?} model={} \
-             input={} cache_read={} cache_write={} read_pct={} write_pct={} \
-             optimal_input={:?} optimal_read_pct={:?} missed_tokens={:?} miss={} \
-             session_input={} session_read={} session_write={} session_read_pct={} \
-             session_optimal_input={} session_optimal_read_pct={:?} \
-             baseline_input={:?} baseline_age_secs={:?} ttl_secs={:?} ttl_remaining_secs={:?} ttl_is_estimate={} \
-             prefix_matches={:?} common_prefix_messages={:?} first_changed_message_index={:?} \
-             system_changed={:?} tools_changed={:?} message_prefix_changed={:?} message_full_hash_changed={:?} dynamic_changed={:?} \
-             message_count={:?} baseline_message_count={:?} tool_count={:?} baseline_tool_count={:?} \
-             system_chars={:?} baseline_system_chars={:?} tools_json_chars={:?} baseline_tools_json_chars={:?} \
-             messages_json_chars={:?} baseline_messages_json_chars={:?} ephemeral_chars={:?} baseline_ephemeral_chars={:?} \
-             ephemeral_message_count={:?} baseline_ephemeral_message_count={:?} message_hashes_present={} baseline_message_hashes_present={} \
-             connection={:?} status_detail={:?} {}",
-            request.turn_number,
-            request.call_index,
-            request.provider,
-            self.kv_cache_provider_label(),
-            request.upstream_provider,
-            request.model,
-            input_tokens,
-            read_tokens,
-            creation_tokens,
-            read_pct,
-            creation_pct,
-            optimal_input_tokens,
-            optimal_read_pct,
-            missed_tokens,
-            miss,
-            self.token_accounting.total_cache_reported_input_tokens,
-            self.token_accounting.total_cache_read_tokens,
-            self.token_accounting.total_cache_creation_tokens,
-            session_read_pct,
-            self.token_accounting.total_cache_optimal_input_tokens,
-            session_optimal_read_pct,
-            baseline_input_tokens,
-            baseline_age_secs,
-            ttl_secs,
-            ttl_remaining_secs,
-            request
-                .baseline
-                .as_ref()
-                .is_some_and(|baseline| crate::provider::cache_ttl_is_estimate(&baseline.provider)),
-            request.baseline_messages_prefix_matches,
-            common_prefix_messages,
-            first_changed_message_index,
-            system_static_hash_changed,
-            tools_hash_changed,
-            message_prefix_changed,
-            message_full_hash_changed,
-            dynamic_hash_changed,
-            current_message_count,
-            baseline_message_count,
-            current_tool_count,
-            baseline_tool_count,
-            current_system_chars,
-            baseline_system_chars,
-            current_tools_json_chars,
-            baseline_tools_json_chars,
-            current_messages_json_chars,
-            baseline_messages_json_chars,
-            current_ephemeral_chars,
-            baseline_ephemeral_chars,
-            current_ephemeral_message_count,
-            baseline_ephemeral_message_count,
-            current_hashes_present,
-            baseline_hashes_present,
-            self.connection_type.as_deref(),
-            self.status_detail.as_deref(),
-            self.kv_cache_diagnostic_fields(request, prompt_tokens),
-        ));
     }
 
     fn fallback_pending_kv_cache_request(&self) -> PendingKvCacheRequest {
@@ -2512,7 +2321,17 @@ impl App {
             return;
         };
         let missed_tokens = expected_tokens.saturating_sub(read_tokens);
-        if missed_tokens < Self::kv_cache_min_missed_tokens(&request.provider) {
+        let is_miss =
+            self.kv_cache
+                .kv_cache_tail
+                .is_miss(&request.provider, expected_tokens, read_tokens);
+        self.kv_cache.kv_cache_tail.observe(
+            &request.provider,
+            expected_tokens,
+            read_tokens,
+            is_miss,
+        );
+        if !is_miss {
             return;
         }
 
@@ -2596,44 +2415,20 @@ impl App {
             return;
         }
 
-        let prefix_tag = if matches!(
+        let agent_matched = matches!(
             reason,
             KvCacheMissReason::LowRead | KvCacheMissReason::ZeroRead
-        ) && Self::kv_cache_checked_prefix_unchanged(request)
-        {
-            " [prefix unchanged]"
-        } else {
-            ""
-        };
+        ) && Self::kv_cache_checked_prefix_unchanged(request);
+        let tags = request.wire().tags(agent_matched);
         self.push_kv_cache_notice(format!(
             "{} KV cache miss [{}]{} {}: ~{} tokens resent ({}). See KV_CACHE_USAGE in logs.",
             if harness_change { "⚠️" } else { "ℹ️" },
             reason.label(),
-            prefix_tag,
+            tags,
             usage,
             token_label,
             detail,
         ));
-    }
-
-    fn kv_cache_checked_prefix_unchanged(request: &PendingKvCacheRequest) -> bool {
-        let Some((previous, current)) = request
-            .baseline
-            .as_ref()
-            .and_then(|baseline| baseline.signature.as_ref())
-            .zip(request.signature.as_ref())
-        else {
-            return false;
-        };
-        previous.message_count > 0
-            && previous.system_static_hash != 0
-            && previous.tools_hash != 0
-            && previous.message_hashes.len() == previous.message_count
-            && current.message_hashes.len() == current.message_count
-            && current.system_static_hash == previous.system_static_hash
-            && current.tools_hash == previous.tools_hash
-            && current.tool_count == previous.tool_count
-            && Self::kv_cache_signatures_prefix_match(current, previous)
     }
 
     /// Specific, human-readable cause: what changed (from -> to) and the
@@ -2666,6 +2461,9 @@ impl App {
             KvCacheMissReason::ZeroRead => M::ZeroRead,
             KvCacheMissReason::LowRead => M::LowRead,
         };
+        if let Some(detail) = request.wire().change_detail(shared) {
+            return detail.into();
+        }
         let baseline = request.baseline.as_ref();
         let first_changed_message = baseline
             .and_then(|baseline| baseline.signature.as_ref())
@@ -2753,6 +2551,13 @@ impl App {
             }
         }
 
+        use crate::kv_cache_monitor::MissReason;
+        match request.wire().changed() {
+            Some(MissReason::SystemChanged) => return KvCacheMissReason::HarnessSystemChanged,
+            Some(MissReason::ToolsChanged) => return KvCacheMissReason::HarnessToolsChanged,
+            Some(MissReason::PrefixChanged) => return KvCacheMissReason::HarnessPrefixChanged,
+            _ => {}
+        }
         if request.baseline_messages_prefix_matches == Some(false) {
             return KvCacheMissReason::HarnessPrefixChanged;
         }
@@ -2771,7 +2576,7 @@ impl App {
         }
         if optimal_pct < Self::KV_CACHE_OPTIMAL_OK_PCT
             || baseline.input_tokens.saturating_sub(read_tokens)
-                >= Self::kv_cache_min_missed_tokens(&request.provider)
+                > self.kv_cache.kv_cache_tail.tolerance(&request.provider)
         {
             return KvCacheMissReason::LowRead;
         }
@@ -2815,6 +2620,9 @@ impl App {
     /// OAuth account serving requests, so an account failover (e.g. after a
     /// 429) is attributed instead of looking like an unexplained eviction.
     fn kv_cache_account(&self) -> Option<String> {
+        if self.is_serverless_session() {
+            return crate::tui::TuiState::startup_oauth_account_label(self);
+        }
         if self.is_remote
             && let Some(label) = self.remote_provider_oauth_account_label.as_deref()
             && !label.is_empty()
@@ -2833,72 +2641,6 @@ impl App {
         } else {
             self.provider.model()
         }
-    }
-
-    fn kv_cache_request_signature(
-        messages: &[Message],
-        tools: &[ToolDefinition],
-        system_static: &str,
-        system_dynamic: &str,
-    ) -> KvCacheRequestSignature {
-        let dynamic_trimmed = system_dynamic.trim();
-        // The dynamic block precedes the transcript, so it is part of the
-        // cached prefix. Hash it with the static block so a change is
-        // attributed to the harness rather than reported as a plain low read.
-        let system_hash = if dynamic_trimmed.is_empty() {
-            stable_hash_str(system_static)
-        } else {
-            stable_hash_str(&format!("{system_static}\n\n{dynamic_trimmed}"))
-        };
-        KvCacheRequestSignature {
-            system_static_hash: system_hash,
-            tools_hash: stable_hash_json(tools),
-            messages_hash: stable_hash_json(&cache_relevant_messages(messages)),
-            message_hashes: message_hashes(messages),
-            message_count: messages.len(),
-            tool_count: tools.len(),
-            system_static_chars: system_static.chars().count(),
-            tools_json_chars: stable_json_len(tools),
-            messages_json_chars: stable_json_len(messages),
-            ephemeral_hash: if dynamic_trimmed.is_empty() {
-                None
-            } else {
-                Some(stable_hash_str(dynamic_trimmed))
-            },
-            ephemeral_chars: dynamic_trimmed.chars().count(),
-            ephemeral_message_count: usize::from(!dynamic_trimmed.is_empty()),
-        }
-    }
-
-    fn kv_cache_signatures_prefix_match(
-        current: &KvCacheRequestSignature,
-        previous: &KvCacheRequestSignature,
-    ) -> bool {
-        if previous.message_count > current.message_count {
-            return false;
-        }
-        if !previous.message_hashes.is_empty() && !current.message_hashes.is_empty() {
-            return current.message_hashes.len() >= previous.message_hashes.len()
-                && current.message_hashes[..previous.message_hashes.len()]
-                    == previous.message_hashes;
-        }
-        if previous.message_count == current.message_count {
-            current.messages_hash == previous.messages_hash
-        } else {
-            false
-        }
-    }
-
-    fn kv_cache_common_prefix_messages(
-        current: &KvCacheRequestSignature,
-        previous: &KvCacheRequestSignature,
-    ) -> usize {
-        current
-            .message_hashes
-            .iter()
-            .zip(previous.message_hashes.iter())
-            .take_while(|(current, previous)| current == previous)
-            .count()
     }
 }
 

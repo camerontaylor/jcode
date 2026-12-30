@@ -43,7 +43,7 @@ impl Provider for MockProvider {
 fn ensure_test_jcode_home() {
     use std::sync::OnceLock;
     static TEST_HOME: OnceLock<std::path::PathBuf> = OnceLock::new();
-    if std::env::var_os("JCODE_HOME").is_some() {
+    if jcode_env::var_os("JCODE_HOME").is_some() {
         return;
     }
     let path = TEST_HOME.get_or_init(|| {
@@ -111,7 +111,7 @@ fn public_key_and_event_plumbing_sends_and_records_the_request_id() {
         other => panic!("expected send, got {other:?}"),
     }
 
-    record_response_id(&mut app, 77);
+    record_response_id(77);
     assert_eq!(response_ids(), vec![77]);
     assert!(on_event(&mut app, &ServerEvent::Done { id: 77 }));
     assert!(response_ids().is_empty());

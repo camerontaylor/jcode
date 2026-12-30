@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
 
 use super::display_width::{
@@ -34,7 +35,7 @@ pub(super) fn copy_point_from_snapshot(
     Some(crate::tui::CopySelectionPoint {
         pane: snapshot.pane,
         abs_line,
-        column: clamp_display_col(text, rel_col).max(copy_start),
+        column: clamp_display_col(&text, rel_col).max(copy_start),
     })
 }
 
@@ -94,25 +95,26 @@ pub(super) fn copy_selection_text_from_wrapped_lines(
         let text = snapshot.wrapped_plain_line(abs_line)?;
         let copy_start = snapshot.wrapped_copy_offset(abs_line).unwrap_or(0);
         let start_col = if abs_line == start.abs_line {
-            clamp_display_col(text, start.column).max(copy_start)
+            clamp_display_col(&text, start.column).max(copy_start)
         } else {
             copy_start
         };
         let end_col = if abs_line == end.abs_line {
-            clamp_display_col(text, end.column).max(copy_start)
+            clamp_display_col(&text, end.column).max(copy_start)
         } else {
-            line_display_width(text)
+            line_display_width(&text)
         };
         if end_col < start_col {
             continue;
         }
-        out.push_str(&semantic_slice(text, start_col, end_col));
+        out.push_str(&semantic_slice(&text, start_col, end_col));
     }
     Some(out)
 }
 
-/// Slice `text` between display columns, replacing any fully or partially
-/// selected inline-math span with its `$source$` LaTeX form.
+/// Slice `text` between display columns, replacing every fully selected
+/// inline-math span with its `$source$` LaTeX form. A span that is only partly
+/// highlighted copies the highlighted glyphs, like any other text.
 fn semantic_slice(text: &str, start_col: usize, end_col: usize) -> std::borrow::Cow<'_, str> {
     let Some(spans) = jcode_tui_markdown::inline_math_spans_for_plain_line(text) else {
         return std::borrow::Cow::Borrowed(display_col_slice_copy(text, start_col, end_col));
@@ -121,7 +123,7 @@ fn semantic_slice(text: &str, start_col: usize, end_col: usize) -> std::borrow::
     let mut col = start_col;
     let mut replaced = false;
     for span in spans.iter() {
-        if span.end_col <= start_col || span.start_col >= end_col {
+        if span.start_col < start_col || span.end_col > end_col {
             continue;
         }
         if span.start_col > col {
@@ -142,6 +144,83 @@ fn semantic_slice(text: &str, start_col: usize, end_col: usize) -> std::borrow::
     std::borrow::Cow::Owned(out)
 }
 
+/// How frame chrome on one raw line is treated when it is part of a selection.
+#[derive(Clone, Copy)]
+enum FrameChrome {
+    /// A `│ ` gutter of this display width precedes the content.
+    Gutter(usize),
+    /// A `┌─ label` / `└─` border row with no content of its own.
+    Border,
+}
+
+/// Frame chrome for the raw lines a selection touches, keyed by raw line.
+///
+/// Code blocks, quotes and text math frames are drawn with a `│ ` gutter and
+/// (for frames) `┌─` / `└─` border rows. None of that is content, so a
+/// selection copies the text inside the frame, the same text its copy badge
+/// would give for the whole block.
+fn frame_chrome_for_selection(
+    snapshot: &CopyViewportSnapshot,
+    start: crate::tui::CopySelectionPoint,
+    end: crate::tui::CopySelectionPoint,
+) -> Vec<(usize, FrameChrome)> {
+    use jcode_tui_markdown::CopyTargetKind;
+    let CopyViewportData::ChatFrame { prepared } = &snapshot.data else {
+        return Vec::new();
+    };
+    let mut chrome = Vec::new();
+    for target in prepared.copy_targets.iter() {
+        let framed = match &target.kind {
+            CopyTargetKind::CodeBlock { .. } | CopyTargetKind::Math { .. } => true,
+            CopyTargetKind::Blockquote => false,
+            CopyTargetKind::Error | CopyTargetKind::ToolOutput => continue,
+        };
+        let first = target.start_line.max(start.abs_line);
+        let last = target.end_line.min(end.abs_line.saturating_add(1));
+        for abs_line in first..last {
+            let Some(map) = snapshot.wrapped_line_map(abs_line) else {
+                continue;
+            };
+            if chrome.last().is_some_and(|(raw, _)| *raw == map.raw_line) {
+                continue;
+            }
+            let Some(text) = snapshot.raw_plain_line(map.raw_line) else {
+                continue;
+            };
+            let body = text.trim_start();
+            let entry = if framed && (body.starts_with("┌─") || body.starts_with("└─")) {
+                FrameChrome::Border
+            } else {
+                let mut rest = body;
+                while let Some(next) = rest.strip_prefix("│ ") {
+                    rest = next;
+                    if framed {
+                        break;
+                    }
+                }
+                if rest == "│" {
+                    rest = "";
+                }
+                if rest.len() == body.len() {
+                    continue;
+                }
+                FrameChrome::Gutter(line_display_width(text) - line_display_width(rest))
+            };
+            chrome.push((map.raw_line, entry));
+        }
+    }
+    chrome.sort_by_key(|(raw, _)| *raw);
+    chrome
+}
+
+fn frame_chrome_at(chrome: &[(usize, FrameChrome)], raw_line: usize) -> Option<FrameChrome> {
+    match chrome.binary_search_by_key(&raw_line, |(raw, _)| *raw) {
+        Ok(index) => Some(chrome[index].1),
+        // A missing chrome row is ordinary content, not a lookup failure.
+        Err(_) => None,
+    }
+}
+
 fn copy_selection_text_from_raw_lines_base(
     snapshot: &CopyViewportSnapshot,
     start: crate::tui::CopySelectionPoint,
@@ -151,6 +230,7 @@ fn copy_selection_text_from_raw_lines_base(
         return None;
     }
 
+    let chrome = frame_chrome_for_selection(snapshot, start, end);
     let start = raw_selection_point(snapshot, start)?;
     let end = raw_selection_point(snapshot, end)?;
     if start.raw_line >= snapshot.raw_plain_line_count()
@@ -158,32 +238,41 @@ fn copy_selection_text_from_raw_lines_base(
     {
         return None;
     }
+    let multi_line = start.raw_line != end.raw_line;
 
     let selected_lines = end
         .raw_line
         .saturating_sub(start.raw_line)
         .saturating_add(1);
     let mut out = String::new();
+    let mut emitted = false;
     for raw_line in start.raw_line..=end.raw_line {
-        if raw_line > start.raw_line {
+        let gutter = match frame_chrome_at(&chrome, raw_line) {
+            // A border row is only copied when it is all that is selected.
+            Some(FrameChrome::Border) if multi_line => continue,
+            Some(FrameChrome::Gutter(width)) => width,
+            _ => 0,
+        };
+        if emitted {
             out.push('\n');
         }
+        emitted = true;
         let text = snapshot.raw_plain_line(raw_line)?;
         if raw_line != start.raw_line && raw_line != end.raw_line {
             if raw_line == start.raw_line + 1 {
                 out.reserve(text.len().saturating_mul(selected_lines.min(8)));
             }
-            out.push_str(&semantic_slice(text, 0, line_display_width(text)));
+            out.push_str(&semantic_slice(text, gutter, line_display_width(text)));
             continue;
         }
         let line_width = line_display_width(text);
         let start_col = if raw_line == start.raw_line {
-            clamp_display_col(text, start.column)
+            start.column.min(line_width).max(gutter)
         } else {
-            0
+            gutter
         };
         let end_col = if raw_line == end.raw_line {
-            clamp_display_col(text, end.column)
+            end.column.min(line_width)
         } else {
             line_width
         };
@@ -202,9 +291,58 @@ fn copy_selection_text_from_raw_lines_base(
     Some(out)
 }
 
-/// Replace selected terminal-image placeholder rows with their semantic LaTeX
-/// source. Normal spans on either side still use the raw logical-line path, so
-/// wrapped prose retains the same copy behavior it has without an image.
+/// Whether a selection should copy a display-math target as LaTeX source.
+///
+/// Image renders have no text under the cursor, so any overlap copies the
+/// source. Text (Unicode) frames copy the source only when the whole formula
+/// body is highlighted. A partial highlight copies the highlighted glyphs.
+fn math_target_copies_source(
+    snapshot: &CopyViewportSnapshot,
+    target: &jcode_tui_messages::CopyTarget,
+    start: crate::tui::CopySelectionPoint,
+    end: crate::tui::CopySelectionPoint,
+) -> bool {
+    let mut first = None;
+    let mut last = None;
+    for line in target.start_line..target.end_line {
+        let Some(text) = snapshot.wrapped_plain_line(line) else {
+            continue;
+        };
+        if text.contains("\0IIMG:") {
+            return true;
+        }
+        let trimmed = text.trim();
+        if line == target.start_line || trimmed.is_empty() || trimmed.starts_with("└─") {
+            continue;
+        }
+        first.get_or_insert(line);
+        last = Some(line);
+    }
+    let (Some(first), Some(last)) = (first, last) else {
+        return true;
+    };
+    // The formula body starts after the frame gutter, so a drag that begins
+    // on the first glyph (not on the `│ ` chrome) still selects all of it.
+    let first_col = snapshot
+        .wrapped_plain_line(first)
+        .map(|text| {
+            let body = text.trim_start();
+            let body = body.strip_prefix("│ ").unwrap_or(body).trim_start();
+            line_display_width(&text) - line_display_width(body)
+        })
+        .unwrap_or(0)
+        .max(snapshot.wrapped_copy_offset(first).unwrap_or(0));
+    let last_col = snapshot
+        .wrapped_plain_line(last)
+        .map(|text| line_display_width(text.trim_end()))
+        .unwrap_or(0);
+    (start.abs_line, start.column) <= (first, first_col)
+        && (last, last_col) <= (end.abs_line, end.column)
+}
+
+/// Replace selected display math with its semantic LaTeX source. Normal spans
+/// on either side still use the raw logical-line path, so wrapped prose
+/// retains the same copy behavior it has without math.
 fn copy_selection_text_with_math_targets(
     snapshot: &CopyViewportSnapshot,
     start: crate::tui::CopySelectionPoint,
@@ -227,6 +365,7 @@ fn copy_selection_text_with_math_targets(
                 // into any part of its label/body does.
                 && (target.start_line, 0) < (end.abs_line, end.column)
                 && (start.abs_line, start.column) < (target.end_line, 0)
+                && math_target_copies_source(snapshot, target, start, end)
         })
         .collect();
     if math_targets.is_empty() {
@@ -240,16 +379,16 @@ fn copy_selection_text_with_math_targets(
             let last_line = target.start_line - 1;
             let last_col = snapshot
                 .wrapped_plain_line(last_line)
-                .map(line_display_width)
+                .map(|text| line_display_width(&text))
                 .unwrap_or(0);
             let normal_end = crate::tui::CopySelectionPoint {
                 pane: cursor.pane,
                 abs_line: last_line,
                 column: last_col,
             };
-            parts.push(copy_segment_text(snapshot, cursor, normal_end)?);
+            parts.push(Cow::Owned(copy_segment_text(snapshot, cursor, normal_end)?));
         }
-        parts.push(target.content.clone());
+        parts.push(Cow::Borrowed(target.content.as_ref()));
         cursor = crate::tui::CopySelectionPoint {
             pane: cursor.pane,
             abs_line: target.end_line,
@@ -260,7 +399,7 @@ fn copy_selection_text_with_math_targets(
     if (cursor.abs_line, cursor.column) <= (end.abs_line, end.column)
         && cursor.abs_line < snapshot.wrapped_plain_line_count()
     {
-        parts.push(copy_segment_text(snapshot, cursor, end)?);
+        parts.push(Cow::Owned(copy_segment_text(snapshot, cursor, end)?));
     }
     Some(parts.join("\n"))
 }
@@ -281,6 +420,7 @@ pub(super) fn copy_selection_metrics_from_raw_lines(
         return None;
     }
 
+    let chrome = frame_chrome_for_selection(snapshot, start, end);
     let start = raw_selection_point(snapshot, start)?;
     let end = raw_selection_point(snapshot, end)?;
     if start.raw_line >= snapshot.raw_plain_line_count()
@@ -288,29 +428,35 @@ pub(super) fn copy_selection_metrics_from_raw_lines(
     {
         return None;
     }
+    let multi_line = start.raw_line != end.raw_line;
 
     let mut chars = 0usize;
     let mut lines = 0usize;
     for raw_line in start.raw_line..=end.raw_line {
-        if raw_line > start.raw_line {
+        let gutter = match frame_chrome_at(&chrome, raw_line) {
+            Some(FrameChrome::Border) if multi_line => continue,
+            Some(FrameChrome::Gutter(width)) => width,
+            _ => 0,
+        };
+        if lines > 0 {
             chars += 1; // the joining '\n'
         }
         lines += 1;
         let text = snapshot.raw_plain_line(raw_line)?;
         if raw_line != start.raw_line && raw_line != end.raw_line {
-            chars += semantic_slice(text, 0, line_display_width(text))
+            chars += semantic_slice(text, gutter, line_display_width(text))
                 .chars()
                 .count();
             continue;
         }
         let line_width = line_display_width(text);
         let start_col = if raw_line == start.raw_line {
-            clamp_display_col(text, start.column)
+            start.column.min(line_width).max(gutter)
         } else {
-            0
+            gutter
         };
         let end_col = if raw_line == end.raw_line {
-            clamp_display_col(text, end.column)
+            end.column.min(line_width)
         } else {
             line_width
         };
@@ -342,7 +488,7 @@ fn raw_selection_point(
         .wrapped_copy_offset(point.abs_line)
         .unwrap_or(0)
         .min(wrapped_text.width());
-    let local_col = clamp_display_col(wrapped_text, point.column).max(display_copy_start);
+    let local_col = clamp_display_col(&wrapped_text, point.column).max(display_copy_start);
     let segment_width = map.end_col.saturating_sub(map.start_col);
     Some(RawSelectionPoint {
         raw_line: map.raw_line,
@@ -363,13 +509,22 @@ mod tests {
     use std::sync::Arc;
 
     fn math_snapshot() -> CopyViewportSnapshot {
-        let plain = vec![
-            "before".to_string(),
-            "  math".to_string(),
-            "\0IIMG:000000001a7ec0de:0002:0014\0".to_string(),
-            String::new(),
-            "after".to_string(),
-        ];
+        math_snapshot_with(&[
+            "before",
+            "  math",
+            "\0IIMG:000000001a7ec0de:0002:0014\0",
+            "",
+            "after",
+        ])
+    }
+
+    /// A Unicode (text) display-math frame, as drawn without a TeX toolchain.
+    fn unicode_math_snapshot() -> CopyViewportSnapshot {
+        math_snapshot_with(&["before", "┌─ math", "│ x² + α", "└─", "after"])
+    }
+
+    fn math_snapshot_with(lines: &[&str]) -> CopyViewportSnapshot {
+        let plain: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
         let wrapped_lines = plain.iter().cloned().map(Line::from).collect();
         let maps = plain
             .iter()
@@ -382,7 +537,6 @@ mod tests {
             .collect();
         let prepared = PreparedMessages {
             wrapped_lines,
-            wrapped_plain_lines: Arc::new(plain.clone()),
             wrapped_copy_offsets: Arc::new(vec![0; plain.len()]),
             raw_plain_lines: Arc::new(plain.clone()),
             wrapped_line_map: Arc::new(maps),
@@ -394,7 +548,7 @@ mod tests {
             edit_tool_ranges: Vec::new(),
             copy_targets: vec![CopyTarget {
                 kind: CopyTargetKind::Math { display: true },
-                content: "$$\nx^2 + \\alpha\n$$".to_string(),
+                content: "$$\nx^2 + \\alpha\n$$".into(),
                 start_line: 1,
                 end_line: 4,
                 badge_line: 1,
@@ -454,8 +608,12 @@ mod tests {
             semantic_slice(&line, 0, width),
             r"Identity $e^{i\pi_{7}} + 1 = 0$ holds"
         );
-        // A partial drag that only touches the formula still copies all of it.
-        assert_eq!(semantic_slice(&line, 10, 12), r"$e^{i\pi_{7}} + 1 = 0$");
+        // A partial drag inside the formula copies only the highlighted glyphs.
+        assert_eq!(
+            semantic_slice(&line, 10, 12),
+            display_col_slice_copy(&line, 10, 12)
+        );
+        assert!(!semantic_slice(&line, 10, 12).contains('$'));
         assert_eq!(semantic_slice(&line, 0, 8), "Identity");
     }
 
@@ -465,6 +623,37 @@ mod tests {
         assert_eq!(
             copy_selection_text_from_raw_lines(&snapshot, point(1, 0), point(3, 0)),
             Some("$$\nx^2 + \\alpha\n$$".to_string())
+        );
+    }
+
+    #[test]
+    fn partial_selection_inside_unicode_math_frame_copies_highlighted_glyphs() {
+        let snapshot = unicode_math_snapshot();
+        assert_eq!(
+            copy_selection_text_from_raw_lines(&snapshot, point(2, 2), point(2, 4)),
+            Some("x²".to_string())
+        );
+        assert_eq!(
+            copy_selection_metrics_from_raw_lines(&snapshot, point(2, 2), point(2, 4)),
+            Some((2, 1))
+        );
+    }
+
+    #[test]
+    fn full_selection_of_unicode_math_frame_copies_latex_source() {
+        let snapshot = unicode_math_snapshot();
+        let source = "$$\nx^2 + \\alpha\n$$".to_string();
+        // From the first glyph, from the gutter, and from the frame label.
+        for start in [point(2, 2), point(2, 0), point(1, 0)] {
+            assert_eq!(
+                copy_selection_text_from_raw_lines(&snapshot, start, point(2, 8)),
+                Some(source.clone()),
+                "{start:?}"
+            );
+        }
+        assert_eq!(
+            copy_selection_text_from_raw_lines(&snapshot, point(0, 0), point(4, 5)),
+            Some(format!("before\n{source}\nafter"))
         );
     }
 }

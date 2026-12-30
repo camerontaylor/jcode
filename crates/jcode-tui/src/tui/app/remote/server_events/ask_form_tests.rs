@@ -60,7 +60,15 @@ fn history(session: &str) -> ServerEvent {
     ServerEvent::History {
         id: 1,
         session_id: session.to_string(),
-        messages: vec![],
+        // Applying history replaces the transcript. An empty one would bring
+        // the onboarding welcome back on hosts with no stored credentials.
+        messages: vec![crate::protocol::HistoryMessage {
+            response_stats: None,
+            role: "user".into(),
+            content: "test".into(),
+            tool_calls: None,
+            tool_data: None,
+        }],
         messages_base_count: None,
         images_unchanged: false,
         images: vec![],
@@ -115,6 +123,9 @@ impl Fixture {
         let mut app = crate::tui::app::tests::create_test_app();
         app.is_remote = true;
         app.remote_session_id = Some(session.to_string());
+        // Keep the onboarding welcome from outranking the form on hosts with
+        // no stored credentials, such as CI runners.
+        app.push_display_message(crate::tui::DisplayMessage::system("test"));
         ask_form::on_remote_loop_start(&mut app);
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let remote = {
@@ -188,7 +199,7 @@ fn answer_and_submit(app: &mut crate::tui::app::App, request_id: u64) -> Elicita
         KeyModifiers::NONE,
         None,
     ));
-    ask_form::record_response_id(app, request_id);
+    ask_form::record_response_id(request_id);
     response
 }
 
@@ -256,7 +267,7 @@ fn same_session_history_preserves_forms_drafts_and_response_ids() {
     go_to_submit(&mut fixture.app);
     let response = expect_send(fixture.key(KeyCode::Enter));
     assert_eq!(accept_content(&response).get("q1"), Some(&json!("a")));
-    ask_form::record_response_id(&mut fixture.app, 77);
+    ask_form::record_response_id(77);
 
     // A later refresh still keeps the response ownership.
     fixture.feed(history(SESSION));
@@ -447,7 +458,7 @@ fn duplicate_submit_is_ignored_while_a_response_is_outstanding() {
 
     expect_consumed(fixture.key(KeyCode::Enter));
     expect_consumed(fixture.key(KeyCode::Char('2')));
-    ask_form::record_response_id(&mut fixture.app, 21);
+    ask_form::record_response_id(21);
     assert_eq!(accept_content(&first).get("q1"), Some(&json!("a")));
 }
 

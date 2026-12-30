@@ -5,13 +5,18 @@
 //! account's reset for the week.
 
 use super::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const API_BASE: &str = "https://api.anthropic.com";
 const STATUS_PATH: &str = "/api/oauth/usage?at_wall=1&skip_spend=1";
 const PROFILE_PATH: &str = "/api/oauth/profile";
 /// Server-side program name of the weekly session-limit reset.
 const PROGRAM: &str = "juniper_tide";
+
+#[derive(Serialize)]
+struct ResetRequest {
+    program: &'static str,
+}
 
 pub use jcode_usage_types::AnthropicLimitResetOffer;
 
@@ -269,6 +274,7 @@ pub(super) async fn fresh_access_token(account_label: Option<&str>) -> Result<St
 pub async fn prepare_anthropic_limit_reset(
     account_label: Option<String>,
 ) -> Result<std::result::Result<PendingAnthropicLimitReset, AnthropicLimitResetUnavailable>> {
+    let account_label = account_label.or_else(auth::claude::active_account_label);
     let access_token = fresh_access_token(account_label.as_deref()).await?;
     prepare_with_token(&reset_client()?, API_BASE, access_token, account_label).await
 }
@@ -304,9 +310,10 @@ async fn prepare_with_token(
         .context("This Claude login has no organization, so its limits cannot be reset.")?;
     let email = profile.account.and_then(|account| account.email);
     let account_display = match (account_label.as_deref(), email) {
-        (Some(label), Some(email)) => format!("{} ({})", display_text(label), display_text(&email)),
-        (Some(label), None) => display_text(label),
-        (None, Some(email)) => display_text(&email),
+        (_, Some(email)) => display_text(&crate::auth::account_store::mask_email(&email)),
+        (Some(label), None) => display_text(&crate::auth::account_store::provider_account_name(
+            "claude", label,
+        )),
         (None, None) => "current Claude login".to_string(),
     };
     Ok(Ok(PendingAnthropicLimitReset {
@@ -375,9 +382,17 @@ impl AnthropicLimitResetOutcome {
 pub async fn consume_anthropic_limit_reset(
     pending: &PendingAnthropicLimitReset,
 ) -> Result<AnthropicLimitResetOutcome> {
+    let started = Instant::now();
     let result = consume_with_client(&reset_client()?, API_BASE, pending).await;
-    // Invalidate even on uncertain errors: a timed-out claim may have applied.
-    invalidate_anthropic_usage_reset_state(pending.account_label.as_deref());
+    // Recheck even on uncertain errors, but a timeout cannot disprove a denial.
+    let label = pending.account_label();
+    invalidate_anthropic_reset_cache(label);
+    if result
+        .as_ref()
+        .is_ok_and(AnthropicLimitResetOutcome::limits_cleared)
+    {
+        crate::provider::models::clear_quota_unavailability_after_reset("claude", label, started);
+    }
     result
 }
 
@@ -392,7 +407,7 @@ async fn consume_with_client(
     );
     let result = async {
         let response = authorize(client.post(url), &pending.access_token)
-            .json(&serde_json::json!({ "program": PROGRAM }))
+            .json(&ResetRequest { program: PROGRAM })
             .send()
             .await
             .context("Could not receive the Claude reset result")?;
@@ -412,16 +427,41 @@ async fn consume_with_client(
     })
 }
 
-/// Drop cached quota and temporary unavailability for one Claude login after a
-/// reset. Only local state changes, so this is safe to repeat.
+/// Apply a confirmed reset notification to one pinned Claude login.
 pub fn invalidate_anthropic_usage_reset_state(account_label: Option<&str>) {
+    let started = Instant::now();
+    invalidate_anthropic_reset_cache(account_label);
+    crate::provider::models::clear_quota_unavailability_after_reset(
+        "claude",
+        account_label,
+        started,
+    );
+}
+
+/// A claim may have applied even if the caller lost the response. Refresh the
+/// display in that case without treating a missing result as recovery.
+pub(super) fn invalidate_anthropic_reset_cache(account_label: Option<&str>) {
     super::cache::invalidate_anthropic_usage_after_reset(account_label);
     if let Some(label) = account_label {
         super::banked::record_anthropic_offer(label, None);
     }
-    crate::provider::clear_claude_provider_unavailability_for_account_label(account_label);
 }
 
 #[cfg(test)]
 #[path = "anthropic_reset_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod request_serialization_tests {
+    use super::*;
+
+    #[test]
+    fn reset_request_matches_legacy_bytes_without_sending() {
+        let expected = serde_json::to_vec(&serde_json::json!({ "program": PROGRAM })).unwrap();
+        let builder = reqwest::Client::new()
+            .post("https://example.invalid/reset")
+            .json(&ResetRequest { program: PROGRAM });
+        let request = builder.build().unwrap();
+        assert_eq!(request.body().unwrap().as_bytes().unwrap(), expected);
+    }
+}

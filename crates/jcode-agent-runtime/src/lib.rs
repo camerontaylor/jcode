@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 use std::sync::Arc;
 
 /// A soft interrupt message queued for injection at the next safe point.
@@ -15,9 +16,13 @@ pub struct SoftInterruptMessage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoftInterruptSource {
+    JarvisUser,
     User,
     System,
     BackgroundTask,
+    /// A swarm peer changed a file this agent edited. Typed so clients can
+    /// render it without the notice text carrying an identifying prefix.
+    FileActivity,
 }
 
 /// Thread-safe soft interrupt queue that can be accessed without holding the agent lock.
@@ -52,9 +57,22 @@ impl InterruptSignal {
     }
 
     pub fn fire(&self) {
+        drop(self.fire_deferred());
+    }
+
+    /// Publish the interrupt now, waking async waiters when the guard drops.
+    /// This lets a caller snapshot the owners protected by a lock without
+    /// running arbitrary wakers under that lock. Never hold it across await.
+    pub fn fire_deferred(&self) -> impl Drop + '_ {
+        struct Wake<'a>(&'a tokio::sync::Notify);
+        impl Drop for Wake<'_> {
+            fn drop(&mut self) {
+                self.0.notify_waiters();
+            }
+        }
         self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        self.notify.notify_waiters();
+        Wake(&self.notify)
     }
 
     pub fn is_set(&self) -> bool {

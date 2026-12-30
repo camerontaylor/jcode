@@ -64,6 +64,15 @@ pub fn register_active_pid(session_id: &str, pid: u32) {
     }
 }
 
+/// The other live process that owns `session_id`, if there is one. Servers
+/// share session and swarm files, so check this before starting a session
+/// that nobody asked for by name.
+pub fn session_owned_elsewhere(session_id: &str) -> Option<u32> {
+    let raw = std::fs::read_to_string(active_pids_dir()?.join(session_id)).ok()?;
+    let owner = raw.trim().parse::<u32>().ok()?;
+    (owner != std::process::id() && process_is_running(owner)).then_some(owner)
+}
+
 /// Remove the active-PID record for `session_id`, if present.
 pub fn unregister_active_pid(session_id: &str) {
     if let Some(dir) = active_pids_dir() {
@@ -220,8 +229,7 @@ fn process_is_running(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    jcode_sys::pid_exists(pid as i32)
 }
 
 #[cfg(not(unix))]
@@ -524,7 +532,7 @@ mod tests {
 
         let _guard = lock_env();
         // Root ignores the directory write bit, so unlink would succeed anyway.
-        if unsafe { libc::geteuid() } == 0 {
+        if jcode_sys::geteuid() == 0 {
             return;
         }
         let temp = tempfile::tempdir().expect("tempdir");

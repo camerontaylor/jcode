@@ -122,6 +122,10 @@ pub struct FileTouch {
     pub summary: Option<String>,
     /// Optional compact preview of what changed. Keep this short and already truncated.
     pub detail: Option<String>,
+    /// Lines added by this touch (0 for reads).
+    pub added: u64,
+    /// Lines removed by this touch (0 for reads).
+    pub removed: u64,
 }
 
 /// Streaming output tail for a swarm worker session, used to render the inline
@@ -422,6 +426,11 @@ pub enum SessionUpdateStatus {
 pub enum BusEvent {
     ToolUpdated(ToolEvent),
     TodoUpdated(TodoEvent),
+    /// A session's stored todo list, plan or goals were rewritten. Carries the
+    /// session id. Unlike `TodoUpdated` this fires for every writer, and only
+    /// client connections consume it, to push a fresh snapshot to windows
+    /// showing that session.
+    TodoStateStored(String),
     /// The coordinator changed a lane a worker owns; the worker's todo list
     /// was rewritten to match and the worker should be told.
     LaneEdited(LaneEdited),
@@ -556,8 +565,28 @@ impl Drop for PendingRuntimeDelivery {
     }
 }
 
+/// Keep the 256-event lag window without preallocating space for the largest
+/// event in every slot. Clone payloads outside the channel lock and let the
+/// last reader take ownership when possible. Reliable runtime delivery is
+/// separate and does not use this ring.
+pub struct BusReceiver(broadcast::Receiver<Arc<BusEvent>>);
+
+impl BusReceiver {
+    pub fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    pub async fn recv(&mut self) -> Result<BusEvent, broadcast::error::RecvError> {
+        self.0.recv().await.map(Arc::unwrap_or_clone)
+    }
+
+    pub fn try_recv(&mut self) -> Result<BusEvent, broadcast::error::TryRecvError> {
+        self.0.try_recv().map(Arc::unwrap_or_clone)
+    }
+}
+
 pub struct Bus {
-    sender: broadcast::Sender<BusEvent>,
+    sender: broadcast::Sender<Arc<BusEvent>>,
     runtime_pending: Arc<AtomicUsize>,
     runtime_epoch: AtomicUsize,
     runtime_publication: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<RuntimeBusDelivery>>>,
@@ -615,8 +644,8 @@ impl Bus {
         }
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<BusEvent> {
-        self.sender.subscribe()
+    pub fn subscribe(&self) -> BusReceiver {
+        BusReceiver(self.sender.subscribe())
     }
 
     pub fn subscribe_runtime(&self) -> tokio::sync::mpsc::UnboundedReceiver<RuntimeBusDelivery> {
@@ -698,7 +727,7 @@ impl Bus {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *latest = Some(status.clone());
         }
-        let _ = self.sender.send(event);
+        let _ = self.sender.send(Arc::new(event));
     }
 
     pub fn latest_update_status(&self) -> Option<UpdateStatus> {
@@ -766,7 +795,7 @@ impl Bus {
                 state.publish_pending = false;
                 state.last_published_at = Some(Instant::now());
                 drop(state);
-                if sender.send(BusEvent::ModelsUpdated).is_err() {
+                if sender.send(Arc::new(BusEvent::ModelsUpdated)).is_err() {
                     crate::logging::debug("Model update notification has no subscribers");
                 }
             });
@@ -781,6 +810,35 @@ impl Bus {
 mod tests {
     use super::{Bus, BusEvent};
     use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn observer_ring_preserves_independent_payloads_and_lag_window() {
+        use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+        let bus = Bus::new();
+        let mut fast = bus.subscribe();
+        let mut slow = bus.subscribe();
+        bus.publish(BusEvent::TodoStateStored("original".to_owned()));
+        let BusEvent::TodoStateStored(mut first) = fast.try_recv().unwrap() else {
+            panic!()
+        };
+        first.clear();
+        assert!(
+            matches!(slow.recv().await, Ok(BusEvent::TodoStateStored(text)) if text == "original")
+        );
+        for i in 0..257 {
+            bus.publish(BusEvent::TodoStateStored(i.to_string()));
+            assert!(
+                matches!(fast.recv().await, Ok(BusEvent::TodoStateStored(text)) if text == i.to_string())
+            );
+        }
+        assert!(matches!(slow.try_recv(), Err(TryRecvError::Lagged(1))));
+        assert!(matches!(slow.try_recv(), Ok(BusEvent::TodoStateStored(text)) if text == "1"));
+        assert!(matches!(fast.try_recv(), Err(TryRecvError::Empty)));
+        assert!(!fast.is_closed());
+        drop(bus);
+        assert!(fast.is_closed());
+        assert!(matches!(fast.recv().await, Err(RecvError::Closed)));
+    }
 
     fn completion() -> BusEvent {
         BusEvent::SwarmAwaitCompleted(super::SwarmAwaitCompleted {

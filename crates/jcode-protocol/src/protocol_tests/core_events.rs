@@ -130,15 +130,25 @@ fn test_model_changed_oauth_identity_legacy_and_redaction() -> Result<()> {
 fn test_request_roundtrip() -> Result<()> {
     let req = Request::Message {
         id: 1,
+        jarvis_voice: false,
         content: "hello".to_string(),
         images: vec![],
         system_reminder: None,
         active_skill: Some("verification".to_string()),
         no_reply: false,
+        reconcile_turn: None,
     };
     let json = serde_json::to_string(&req)?;
+    assert!(!json.contains("reconcile_turn"));
     let decoded = parse_request_json(&json)?;
     assert_eq!(decoded.id(), 1);
+    assert!(matches!(
+        decoded,
+        Request::Message {
+            reconcile_turn: None,
+            ..
+        }
+    ));
     Ok(())
 }
 
@@ -146,6 +156,7 @@ fn test_request_roundtrip() -> Result<()> {
 fn test_soft_interrupt_images_roundtrip_and_legacy_default() -> Result<()> {
     let req = Request::SoftInterrupt {
         id: 2,
+        jarvis_voice: false,
         content: "look at this".to_string(),
         images: vec![("image/png".to_string(), "ZmFrZQ==".to_string())],
         urgent: true,
@@ -182,6 +193,7 @@ fn test_soft_interrupt_images_roundtrip_and_legacy_default() -> Result<()> {
 fn test_soft_interrupt_ids_wire_shape_and_legacy_defaults() -> Result<()> {
     let req = Request::SoftInterrupt {
         id: 4,
+        jarvis_voice: false,
         content: "steer".to_string(),
         images: Vec::new(),
         urgent: false,
@@ -545,15 +557,31 @@ fn test_interrupted_event_decodes_from_json() -> Result<()> {
 
 #[test]
 fn test_connection_type_event_roundtrip() -> Result<()> {
-    let event = ServerEvent::ConnectionType {
-        connection: "websocket".to_string(),
-    };
-    let json = encode_event(&event);
-    let decoded = parse_event_json(json.trim())?;
-    let ServerEvent::ConnectionType { connection } = decoded else {
-        return Err(anyhow!("wrong event type"));
-    };
-    assert_eq!(connection, "websocket");
+    use jcode_message_types::cache::{CacheEvidence, WebSocketReset, WirePrefix};
+    for cache in [
+        None,
+        Some(CacheEvidence {
+            prefix: Some(WirePrefix::InputChanged { index: 3 }),
+            ws_reset: Some(WebSocketReset::PrefixChanged),
+        }),
+    ] {
+        let event = ServerEvent::ConnectionType {
+            connection: "websocket".into(),
+            cache,
+        };
+        let json = encode_event(&event);
+        assert_eq!(json.contains("\"cache\""), cache.is_some());
+        let decoded = parse_event_json(json.trim())?;
+        let ServerEvent::ConnectionType {
+            connection,
+            cache: actual,
+        } = decoded
+        else {
+            return Err(anyhow!("wrong event type"));
+        };
+        assert_eq!(connection, "websocket");
+        assert_eq!(actual, cache);
+    }
     Ok(())
 }
 
@@ -764,6 +792,8 @@ fn test_history_event_roundtrip_preserves_side_panel_snapshot() -> Result<()> {
         token_usage_totals: Some(TokenUsageTotals {
             cache_prompt_tokens: Some(130),
             messages_with_token_usage: 2,
+            metered_cost_nanos: Some(123_456),
+            partial: false,
             input_tokens: 123,
             output_tokens: 45,
             cache_reported_input_tokens: 100,
@@ -1034,10 +1064,9 @@ fn history_prefix_fingerprint_is_stable_and_streaming_consistent() {
 
 #[test]
 fn history_delta_fields_are_backward_compatible() {
-    let event: ServerEvent = serde_json::from_str(
-        r#"{"type":"history","id":1,"session_id":"s","messages":[]}"#,
-    )
-    .expect("legacy History without messages_base_count");
+    let event: ServerEvent =
+        serde_json::from_str(r#"{"type":"history","id":1,"session_id":"s","messages":[]}"#)
+            .expect("legacy History without messages_base_count");
     let ServerEvent::History {
         messages_base_count,
         ..

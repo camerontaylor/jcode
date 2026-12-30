@@ -1,8 +1,12 @@
 use super::idle_animation_repaint::{copy_cells_in, idle_animation_partial_repaint_allowed};
+#[path = "run_shell_remote_execution.rs"]
+mod remote_execution;
+
+use super::spinner_ticker::SpinnerTicker;
 use super::*;
 
 fn report_reload_interaction_gap() {
-    let Ok(started) = std::env::var("JCODE_RELOAD_GAP_STARTED_MS") else {
+    let Ok(started) = jcode_env::var("JCODE_RELOAD_GAP_STARTED_MS") else {
         return;
     };
     crate::env::remove_var("JCODE_RELOAD_GAP_STARTED_MS");
@@ -69,25 +73,58 @@ pub(crate) fn refresh_preview_redraw_timer(
     }
 }
 
-pub(super) fn status_spinner_interval() -> tokio::time::Interval {
-    status_spinner_interval_after(STATUS_SPINNER_ONLY_INTERVAL)
+/// Most server events handled in one wakeup while they are being batched.
+const SERVER_EVENT_DRAIN_MAX: usize = 256;
+
+/// Whether server events may be read in batches instead of one per wakeup:
+/// only for an unfocused client that is mirroring a turn in flight. A focused
+/// client, or one with nothing running, reads every event as it arrives.
+pub(super) fn hold_server_events_while_unfocused(app: &App) -> bool {
+    app.is_processing && !app.client_focused()
 }
 
-pub(super) fn reset_status_spinner_interval(interval: &mut tokio::time::Interval, app: &App) {
-    *interval = status_spinner_interval_after(status_spinner_delay_until_next_frame(
+/// Whether the spinner thread's ticks should service the loop's other
+/// deadlines in place of runtime timers.
+///
+/// The loop runs in `block_on` on the main thread, so arming a runtime timer
+/// there unparks the worker that owns the timer driver, and its expiry wakes
+/// that worker again. A backtrace of every driver unpark on an unfocused client
+/// mirroring a streamed turn showed nothing else: the redraw tick, the server
+/// event hold and the redraw deferral, re-armed about eight times a second
+/// between them. The spinner thread already wakes the loop every 80ms then, so
+/// those deadlines are checked on its ticks and the timers stay unarmed.
+///
+/// Only for an unfocused client, where being up to half a spinner frame early
+/// or late is invisible, and only when the tick period is coarse enough to be
+/// kept by 80ms steps.
+pub(super) fn spinner_drives_deadlines(
+    spinner_available: bool,
+    focused: bool,
+    redraw_period: Duration,
+) -> bool {
+    spinner_available && !focused && redraw_period >= STATUS_SPINNER_ONLY_INTERVAL * 2
+}
+
+/// Whether a deadline checked on a spinner tick counts as reached. Half a
+/// frame of slack rounds to the nearest tick, so a 250ms deadline is met on the
+/// third tick (240ms) and not the fourth (320ms).
+pub(super) fn deadline_due_on_spinner_tick(
+    deadline: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> bool {
+    now + STATUS_SPINNER_ONLY_INTERVAL / 2 >= deadline
+}
+
+/// Spinner cadence. Not a runtime timer: see [`SpinnerTicker`] for why that
+/// cost four thread wakeups per frame.
+pub(super) fn status_spinner_interval() -> SpinnerTicker {
+    SpinnerTicker::new(STATUS_SPINNER_ONLY_INTERVAL, STATUS_SPINNER_ONLY_INTERVAL)
+}
+
+pub(super) fn reset_status_spinner_interval(interval: &mut SpinnerTicker, app: &App) {
+    interval.reset_after(status_spinner_delay_until_next_frame(
         status_spinner_elapsed(app),
     ));
-}
-
-fn status_spinner_interval_after(delay: Duration) -> tokio::time::Interval {
-    let mut interval = tokio::time::interval_at(
-        tokio::time::Instant::now() + delay,
-        STATUS_SPINNER_ONLY_INTERVAL,
-    );
-    // The spinner is visual liveness, not simulated time. If terminal/input work delays a tick,
-    // skip the missed frames instead of bursting them later.
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    interval
 }
 
 fn status_spinner_elapsed(app: &App) -> f32 {
@@ -124,11 +161,17 @@ pub(super) fn status_spinner_only_symbol(app: &App) -> Option<&'static str> {
     // responsive instead of choppy at the ~1 Hz passive-liveness redraw rate.
     // When decorative animations are off it advances at the smooth liveness
     // rate; otherwise it uses the full-rate spinner clock.
+    // A focused client streams text as full frames fast enough to carry the
+    // spinner. An unfocused one batches text slowly, so the spinner needs this
+    // path to keep its normal 80ms motion between batches.
     if !app.is_processing
-        || !app.streaming.streaming_text.is_empty()
+        || (!app.streaming.streaming_text.is_empty() && app.client_focused())
         || app.centered_mode()
         || app.has_pending_mouse_scroll_animation()
         || app.remote_startup_phase_active()
+        // Out of sight: park the spinner thread. The slow hidden tick keeps
+        // the status row current for when the window is shown again.
+        || crate::tui::window_visibility::hidden(app.client_focused())
     {
         return None;
     }
@@ -306,7 +349,9 @@ fn idle_animation_fast_path_blocked_reason(
 
 #[derive(Default)]
 pub(super) struct StatusSpinnerRenderer {
-    last_frame: Option<Buffer>,
+    /// Ratatui's previous buffer owns the cells. Remember only whether a frame
+    /// was presented and its bounds, since a resize resets both buffers.
+    last_frame_area: Option<Rect>,
     last_theme: jcode_tui_style::ThemeMode,
     last_full_frame_at: Option<Instant>,
     /// Animated rectangle whose surrounding cells are currently seeded into
@@ -338,7 +383,7 @@ impl StatusSpinnerRenderer {
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.last_frame = None;
+        self.last_frame_area = None;
         self.last_full_frame_at = None;
         // Nothing is known to be seeded any more, so the next animation-only
         // repaint must do one full seed before it may copy just the animated
@@ -347,12 +392,34 @@ impl StatusSpinnerRenderer {
         self.last_full_frame_input.clear();
     }
 
-    /// Remember only the cells a partial repaint changed, before ratatui resets
-    /// its working buffer. The snapshot must match the flushed frame exactly.
-    fn remember_partial_frame(&mut self, rendered: &Buffer, area: Rect) {
-        if let Some(last) = self.last_frame.as_mut() {
-            copy_cells_in(rendered, last, area);
+    fn partial_buffers<'a, B: ratatui::backend::Backend>(
+        &self,
+        terminal: &'a mut ratatui::Terminal<B>,
+    ) -> Option<(&'a mut Buffer, &'a Buffer)> {
+        let (current, previous) = terminal.current_and_previous_buffers();
+        (self.last_frame_area == Some(previous.area) && current.area == previous.area)
+            .then_some((current, previous))
+    }
+
+    fn seed_animation_buffer<'a, B: ratatui::backend::Backend>(
+        &mut self,
+        terminal: &'a mut ratatui::Terminal<B>,
+        area: Rect,
+    ) -> Option<&'a mut Buffer> {
+        let (current, previous) = self.partial_buffers(terminal)?;
+        if !previous.area.contains((area.x, area.y).into())
+            || area.right() > previous.area.right()
+            || area.bottom() > previous.area.bottom()
+        {
+            return None;
         }
+        if self.seeded_animation_area == Some(area) {
+            copy_cells_in(previous, current, area);
+        } else {
+            current.content.clone_from(&previous.content);
+            self.seeded_animation_area = Some(area);
+        }
+        Some(current)
     }
 
     /// Present an animation frame and forget its working-buffer seed.
@@ -389,7 +456,7 @@ impl StatusSpinnerRenderer {
             return false;
         }
         let blocked = idle_animation_fast_path_blocked_reason(&IdleAnimationFastPathInputs {
-            has_previous_frame: self.last_frame.is_some(),
+            has_previous_frame: self.last_frame_area.is_some(),
             animation_active: crate::tui::idle_donut_active(app),
             has_animation_area: crate::tui::ui::last_idle_animation_area().is_some(),
             force_full_redraw: app.force_full_redraw,
@@ -419,14 +486,8 @@ impl StatusSpinnerRenderer {
     /// Returns `false` when the fast path cannot be used, in which case the
     /// caller must fall back to a full redraw.
     ///
-    /// "Cheap" here is relative to a full render, but this used to be far more
-    /// expensive than it needed to be: it cloned the entire screen buffer twice
-    /// per frame (`clone_from` to seed the working buffer, then `clone` to keep a
-    /// copy) even though only `area` changes. At 60fps on a 160x48 terminal that
-    /// is ~920k cell copies a second to update ~2200 cells. Measured on a real
-    /// session, the animation cost 0.257 CPU cores over an idle client and nearly
-    /// doubled keystroke latency (p50 6.6ms vs 3.5ms). Now only the animated rows
-    /// are touched, in both buffers.
+    /// Seed from ratatui's diff baseline. Swapping promotes the rendered cells
+    /// to the next baseline without copying them or sampling the clock again.
     pub(super) fn draw_idle_animation_only(
         &mut self,
         app: &App,
@@ -435,63 +496,38 @@ impl StatusSpinnerRenderer {
         if self.last_theme != jcode_tui_style::theme_mode() {
             return Ok(false);
         }
-        let Some(previous_frame) = self.last_frame.as_ref() else {
-            return Ok(false);
-        };
         let Some(area) = crate::tui::ui::last_idle_animation_area() else {
             return Ok(false);
         };
-        // The terminal may have been resized since that frame was captured.
-        if !previous_frame.area.contains((area.x, area.y).into())
-            || area.right() > previous_frame.area.right()
-            || area.bottom() > previous_frame.area.bottom()
-        {
+        let Some(current_buffer) = self.seed_animation_buffer(terminal, area) else {
             return Ok(false);
-        }
-
-        {
-            let current_buffer = terminal.current_buffer_mut();
-            if current_buffer.area != previous_frame.area {
-                return Ok(false);
-            }
-            // Seed the working buffer from the last known frame. Only the
-            // animated rows can differ once this path owns the screen (it is the
-            // only writer between full frames), so a live seed can reuse just
-            // those rows. `swap_buffers` resets the next working buffer, and the
-            // presentation hook below invalidates the seed at that boundary.
-            if self.seeded_animation_area == Some(area) {
-                copy_cells_in(previous_frame, current_buffer, area);
-            } else {
-                current_buffer.area = previous_frame.area;
-                current_buffer.content.clone_from(&previous_frame.content);
-                self.seeded_animation_area = Some(area);
-            }
-            crate::tui::ui::render_idle_animation_into(
-                current_buffer,
-                area,
-                crate::tui::TuiState::animation_elapsed(app),
-            );
-        }
+        };
+        crate::tui::ui::render_idle_animation_into(
+            current_buffer,
+            area,
+            crate::tui::TuiState::animation_elapsed(app),
+        );
 
         // Same protocol as the one-cell spinner fast path: keep ratatui's
         // virtual buffers authoritative, flush the diff inside a synchronized
         // update, and preserve the user's cursor position.
+        let previous_area = self.last_frame_area.take();
         crossterm::queue!(
             terminal.backend_mut(),
             BeginSynchronizedUpdate,
             SavePosition
         )?;
-        terminal.flush()?;
-        crossterm::queue!(
+        let flush_result = terminal.flush();
+        let cleanup_result = crossterm::queue!(
             terminal.backend_mut(),
             RestorePosition,
             EndSynchronizedUpdate
-        )?;
-        // Retain exactly the flushed cells. Re-rendering samples a later clock
-        // and doubles scene work while potentially diverging from the screen.
-        self.remember_partial_frame(terminal.current_buffer_mut(), area);
+        );
+        flush_result?;
+        cleanup_result?;
         self.swap_after_animation_frame(terminal);
         terminal.backend_mut().flush()?;
+        self.last_frame_area = previous_area;
         // Without this the animation-only path was invisible in `draw-stats`:
         // `partial_repaints` stayed at 0 while this path served ~60 repaints a
         // second, which reads as "the cheap path never runs" and sends anyone
@@ -513,7 +549,12 @@ impl StatusSpinnerRenderer {
         app.refresh_terminal_title_metrics();
         app.sync_herdr_agent_state();
         app.poll_oauth_account_telemetry();
-        app.enter_idle_hibernation(self.last_frame.as_ref());
+        // Hibernation may freeze the last completed frame. Borrow it before
+        // either invalidation path clears the terminal's diff baseline.
+        let previous = terminal.previous_buffer();
+        app.enter_idle_hibernation(
+            (self.last_frame_area == Some(previous.area)).then_some(previous),
+        );
         let invalidation = full_frame_invalidation(app.force_full_redraw, app.force_full_repaint);
         let force_full_redraw = invalidation != FullFrameInvalidation::None;
         // Wrap the whole frame (optional clear + diff flush) in a synchronized update so the
@@ -523,8 +564,8 @@ impl StatusSpinnerRenderer {
         let sync = crossterm::execute!(terminal.backend_mut(), BeginSynchronizedUpdate).is_ok();
         match invalidation {
             FullFrameInvalidation::HardClear => {
-                terminal.clear()?;
                 self.invalidate();
+                terminal.clear()?;
             }
             FullFrameInvalidation::SoftRepaint => {
                 invalidate_previous_terminal_buffer(terminal);
@@ -535,10 +576,9 @@ impl StatusSpinnerRenderer {
         app.force_full_redraw = false;
         app.force_full_repaint = false;
 
-        // Take the previous frame so its allocation can be reused below
-        // (`clone_from`) instead of allocating a whole new buffer per frame.
-        let stored_frame = self.last_frame.take();
-        let previous_frame = stored_frame.as_ref();
+        // A failing draw may already have resized or swapped the buffers.
+        // Do not allow partial paints again until presentation succeeds.
+        let previous_area = self.last_frame_area.take();
         let draw_start = Instant::now();
         let mut render_elapsed = Duration::ZERO;
         super::oauth_telemetry::begin_frame();
@@ -550,27 +590,19 @@ impl StatusSpinnerRenderer {
         let total_elapsed = draw_start.elapsed();
         // ratatui-jcode reports how many cells its own diff emitted, so there is
         // no second full-buffer comparison here.
-        let changed_cells = previous_frame
+        let changed_cells = previous_area
             .filter(|_| crate::tui::ui::changed_cells_wanted())
-            .filter(|previous| previous.area == completed.buffer.area)
+            .filter(|area| *area == completed.buffer.area)
             .map(|_| completed.flushed_updates);
         let total_cells = Some(completed.buffer.content.len());
-        let completed_buffer = match stored_frame {
-            Some(mut buffer) => {
-                // Derived `Buffer::clone_from` reallocates; `Vec::clone_from`
-                // reuses the existing cell storage.
-                buffer.area = completed.buffer.area;
-                buffer.content.clone_from(&completed.buffer.content);
-                buffer
-            }
-            None => completed.buffer.clone(),
-        };
-        // `completed` borrows the terminal; it is unused past this point, so the
-        // borrow ends here (NLL) before we touch the backend again below.
+        // Reborrow the completed buffer after releasing the synchronized update.
         let frame_released =
             !sync || crossterm::execute!(terminal.backend_mut(), EndSynchronizedUpdate).is_ok();
         if frame_released {
-            app.acknowledge_rendered_oauth_notice(&completed_buffer);
+            let completed_buffer = terminal.previous_buffer();
+            self.last_frame_area = Some(completed_buffer.area);
+            app.acknowledge_rendered_oauth_notice(completed_buffer);
+            app.note_displayed_frame(completed_buffer.area);
         }
         crate::tui::ui::record_draw_call_attribution(crate::tui::ui::DrawCallAttribution {
             timestamp_ms: crate::tui::ui::wall_clock_ms(),
@@ -586,12 +618,9 @@ impl StatusSpinnerRenderer {
             crate::tui::ui::note_idle_animation_full_repaint();
         }
         self.last_theme = jcode_tui_style::theme_mode();
-        self.last_frame = Some(completed_buffer);
         app.finish_idle_hibernation_frame();
         self.last_full_frame_at = Some(Instant::now());
-        // A full frame rewrote the whole surface, so ratatui's working buffer no
-        // longer matches `last_frame` outside the animated rows. Force the next
-        // animation-only repaint to re-seed before it trusts that again.
+        // A full frame swapped and reset the working buffer.
         self.seeded_animation_area = None;
         // This frame drew the composer as it is now, so the animation-only path
         // may reuse it again until the input changes.
@@ -618,23 +647,17 @@ impl StatusSpinnerRenderer {
         if self.last_theme != jcode_tui_style::theme_mode() {
             return Ok(false);
         }
-        let Some(previous_frame) = self.last_frame.as_ref() else {
+        let Some((_, previous_frame)) = self.partial_buffers(terminal) else {
             return Ok(false);
         };
         let status_area = crate::tui::ui::last_status_area();
-        let status_patchable = status_symbol
-            .zip(status_area)
-            .is_some_and(|(symbol, area)| {
-                render_status_spinner_into_buffer(previous_frame, area, symbol)
-            });
-        if !status_patchable {
+        let Some((symbol, area)) = status_symbol.zip(status_area) else {
+            return Ok(false);
+        };
+        if !render_status_spinner_into_buffer(previous_frame, area, symbol) {
             return Ok(false);
         }
 
-        if terminal.current_buffer_mut().area != previous_frame.area {
-            return Ok(false);
-        }
-        let (symbol, area) = status_symbol.zip(status_area).expect("patchable spinner");
         let mut cell = previous_frame[(area.x, area.y)].clone();
         cell.set_symbol(symbol)
             .set_style(status_spinner_patch_style());
@@ -643,12 +666,13 @@ impl StatusSpinnerRenderer {
         // The only terminal mutation outside ratatui here is cursor save/restore; cell contents still
         // go through Terminal's retained-cell API so the next full-frame diff stays synchronized. Wrap the
         // single-cell update in a synchronized update so it applies atomically (see issue #282).
+        let previous_area = self.last_frame_area.take();
         crossterm::queue!(
             terminal.backend_mut(),
             BeginSynchronizedUpdate,
             SavePosition
         )?;
-        let patch_result = terminal.draw_retained_cell((area.x, area.y).into(), cell.clone());
+        let patch_result = terminal.draw_retained_cell((area.x, area.y).into(), cell);
         let cleanup_result = crossterm::queue!(
             terminal.backend_mut(),
             RestorePosition,
@@ -656,10 +680,8 @@ impl StatusSpinnerRenderer {
         );
         let patched = patch_result?;
         cleanup_result?;
-        if patched && let Some(previous) = self.last_frame.as_mut() {
-            previous[(area.x, area.y)] = cell;
-        }
         terminal.backend_mut().flush()?;
+        self.last_frame_area = previous_area;
         // The working buffer remains reset. A later animation repaint must seed it.
         self.seeded_animation_area = None;
         if !patched {
@@ -836,324 +858,11 @@ impl App {
             rebuild_session: self.rebuild_requested.take(),
             update_session: self.update_requested.take(),
             restart_session: self.restart_requested.take(),
+            restart_local_session: None,
             hibernate_session: self.hibernate_exit_requested.take(),
             cloud_handoff: self.cloud_handoff_requested.take(),
             exit_code: self.requested_exit_code,
             session_id: Some(self.session.id.clone()),
-        })
-    }
-
-    /// Run the TUI in remote mode, connecting to a server
-    pub async fn run_remote(
-        mut self,
-        mut terminal: DefaultTerminal,
-        remote_working_dir: Option<String>,
-    ) -> Result<RunResult> {
-        if crate::tui::is_ssh_remote() {
-            self.session.working_dir = remote_working_dir.clone();
-        }
-        super::terminal_liveness::capture_initial_tty();
-        let mut event_stream = EventStream::new();
-        let mut redraw_period = crate::tui::redraw_interval(&self);
-        let mut redraw_interval = redraw_timer(redraw_period);
-        let mut status_spinner_interval = status_spinner_interval();
-        let mut status_spinner_renderer = StatusSpinnerRenderer::default();
-        let mut needs_redraw = true;
-        let mut first_frame_reported = false;
-        // While unfocused and idle, redraws are throttled to this interval so a
-        // backgrounded session does not repaint at full rate on shared-server bus
-        // chatter. `None` means "no throttled frame drawn yet since losing focus".
-        const UNFOCUSED_IDLE_REDRAW_MIN_INTERVAL: std::time::Duration =
-            std::time::Duration::from_millis(1000);
-        let mut last_unfocused_draw: Option<std::time::Instant> = None;
-        let mut handterm_native_scroll =
-            super::handterm_native_scroll::HandtermNativeScrollClient::connect_from_env();
-        let mut remote_state = remote::RemoteRunState::default();
-
-        // Clears thread-local form state on every return path, including the
-        // `?` early returns below that bypass the end of the loop.
-        struct AskFormLoopGuard;
-        impl Drop for AskFormLoopGuard {
-            fn drop(&mut self) {
-                crate::tui::ask_form::on_remote_loop_exit();
-            }
-        }
-        crate::tui::ask_form::on_remote_loop_start(&mut self);
-        let _ask_form_guard = AskFormLoopGuard;
-
-        'outer: loop {
-            if self.display_messages.is_empty() {
-                if self.server_spawning {
-                    self.set_remote_startup_phase(super::RemoteStartupPhase::StartingServer);
-                } else {
-                    self.set_remote_startup_phase(super::RemoteStartupPhase::Connecting);
-                }
-            }
-            if needs_redraw {
-                if !first_frame_reported {
-                    // The git probe was kicked off when the app was built. Let
-                    // it land (bounded) so the first frame already has the
-                    // branch, dirty counts, and commits rather than growing
-                    // them a frame later.
-                    super::helpers::prime_git_info(FIRST_FRAME_GIT_BUDGET);
-                }
-                status_spinner_renderer.draw_full(&mut self, &mut terminal)?;
-                if !first_frame_reported {
-                    first_frame_reported = true;
-                    report_reload_interaction_gap();
-                }
-                // Close the startup-profile gap: `pre_run_remote` is the last
-                // pre-loop mark, so the first completed paint here is the real
-                // process-to-first-frame point. Logged once via a static guard so
-                // the end-to-end launch cost (including the ~5ms first draw) is
-                // visible in the startup profile without re-marking every frame.
-                {
-                    use std::sync::atomic::{AtomicBool, Ordering};
-                    static FIRST_FRAME_MARKED: AtomicBool = AtomicBool::new(false);
-                    if !FIRST_FRAME_MARKED.swap(true, Ordering::Relaxed) {
-                        crate::startup_profile::mark("first_frame");
-                        crate::startup_profile::report_to_log();
-                    }
-                }
-                reset_status_spinner_interval(&mut status_spinner_interval, &self);
-                needs_redraw = false;
-            }
-
-            let session_to_resume = self.reconnect_target_session_id();
-
-            let mut remote_conn = match remote::connect_with_retry(
-                &mut self,
-                &mut terminal,
-                &mut event_stream,
-                &mut remote_state,
-                session_to_resume.as_deref(),
-                remote_working_dir.as_deref(),
-            )
-            .await?
-            {
-                remote::ConnectOutcome::Connected(remote) => remote,
-                remote::ConnectOutcome::Retry => continue,
-                remote::ConnectOutcome::Quit => break 'outer,
-            };
-            // Exactly once per new connection, before post-connect processing
-            // can deliver replayed forms. A second bump after
-            // `handle_post_connect` would make replay-complete discard forms
-            // that were already replayed into this generation.
-            crate::tui::ask_form::on_connection_replaced(&mut self);
-            status_spinner_renderer.invalidate();
-
-            match remote::handle_post_connect(
-                &mut self,
-                &mut terminal,
-                &mut remote_conn,
-                &mut remote_state,
-                session_to_resume.as_deref(),
-            )
-            .await?
-            {
-                remote::PostConnectOutcome::Ready => {}
-                remote::PostConnectOutcome::Quit => break 'outer,
-            }
-            status_spinner_renderer.invalidate();
-            needs_redraw = true;
-
-            let mut bus_receiver_remote = Bus::global().subscribe();
-            if let Some(status) = Bus::global().latest_update_status() {
-                self.handle_update_status(status);
-                needs_redraw = true;
-            }
-
-            let mut input_redraw = true;
-            let mut deferred_redraw_at: Option<tokio::time::Instant> = None;
-            // Main event loop
-            loop {
-                self.sync_sleep_guard();
-                // The reload fast-start transcript is rendered off-thread. Show
-                // it as soon as it is ready instead of on the next tick: during
-                // remote startup ticks are 1s apart, which held a ready
-                // transcript back 0.5-0.7s until server History landed anyway.
-                needs_redraw |= self.poll_pending_startup_transcript();
-                let desired_redraw = if self.pending_startup_transcript.is_some() {
-                    // Nothing wakes the loop when the transcript thread
-                    // finishes, so poll briefly until it does (~tens of ms).
-                    STARTUP_TRANSCRIPT_POLL
-                } else if self.cloud_job.is_some() {
-                    Duration::from_millis(100)
-                } else {
-                    crate::tui::redraw_interval(&self)
-                };
-                if desired_redraw != redraw_period {
-                    redraw_period = desired_redraw;
-                    redraw_interval = redraw_timer(redraw_period);
-                }
-
-                if needs_redraw {
-                    // Throttle idle full-frame renders while the terminal is
-                    // backgrounded (FocusLost). An unfocused, idle session has
-                    // nothing changing worth a 60fps repaint, so it should not
-                    // repaint at full rate just because other sessions on the
-                    // shared server broadcast bus updates -- that is what made a
-                    // swarm of background windows saturate the CPU. We keep full-
-                    // rate redraws while streaming/processing so visible-but-
-                    // unfocused windows in a tiling WM still show live progress,
-                    // and set_client_focused(true) forces a full repaint on refocus.
-                    let allow_redraw = self.client_focused()
-                        || self.unfocused_redraw_warranted()
-                        || last_unfocused_draw
-                            .map(|t| t.elapsed() >= UNFOCUSED_IDLE_REDRAW_MIN_INTERVAL)
-                            .unwrap_or(true);
-                    // Coalesce event-driven bursts: server events can land a
-                    // few ms apart and each used to trigger a full draw that
-                    // changed nothing. Input-driven and forced redraws still
-                    // paint immediately so typing latency is unaffected.
-                    let coalesce_until =
-                        (!input_redraw && !self.force_full_redraw && !self.force_full_repaint)
-                            .then_some(status_spinner_renderer.last_full_frame_at)
-                            .flatten()
-                            .map(|at| at + EVENT_REDRAW_MIN_INTERVAL)
-                            .filter(|deadline| *deadline > Instant::now());
-                    deferred_redraw_at = coalesce_until.map(tokio::time::Instant::from_std);
-                    if allow_redraw && deferred_redraw_at.is_none() {
-                        input_redraw = false;
-                        // Idle animated screen: repaint only the animation rows
-                        // when nothing else is due (see the local loop).
-                        if status_spinner_renderer.idle_animation_only_available(&self)
-                            && status_spinner_renderer
-                                .draw_idle_animation_only(&self, &mut terminal)?
-                        {
-                            needs_redraw = false;
-                        } else {
-                            status_spinner_renderer.draw_full(&mut self, &mut terminal)?;
-                            reset_status_spinner_interval(&mut status_spinner_interval, &self);
-                            if let Some(native) = handterm_native_scroll.as_mut() {
-                                native.sync_from_app(&self);
-                            }
-                            last_unfocused_draw =
-                                (!self.client_focused()).then(std::time::Instant::now);
-                            needs_redraw = false;
-                        }
-                    }
-                    // When unfocused and throttled, leave needs_redraw set so the
-                    // pending update is coalesced into the next allowed frame.
-                }
-
-                refresh_preview_redraw_timer(&self, &mut redraw_period, &mut redraw_interval);
-
-                if self.should_quit {
-                    break 'outer;
-                }
-
-                if self.pending_queued_dispatch && !self.cloud_handoff_blocks_work() {
-                    self.pending_queued_dispatch = false;
-                    remote::process_remote_followups(&mut self, &mut remote_conn).await;
-                    needs_redraw = true;
-                    continue;
-                }
-
-                tokio::select! {
-                    // Poll in declaration order so user input always wins the
-                    // race against server/bus chatter. During heavy streaming
-                    // the remote event branch is almost always ready; with the
-                    // default random polling it repeatedly outcompetes buffered
-                    // keystrokes, which shows up as a laggy, stuttering input
-                    // line while a turn is running.
-                    biased;
-                    event = event_stream.next() => {
-                        super::wake_stats::note("terminal");
-                        if event.is_some() {
-                            let event_redraw = remote::handle_terminal_event(&mut self, &mut terminal, &mut remote_conn, event).await?;
-                            needs_redraw |= event_redraw;
-                            input_redraw |= event_redraw;
-                        } else if super::terminal_liveness::terminal_abandoned() {
-                            // Input EOF with the controlling terminal gone:
-                            // orphaned client (see local loop). Exit; the
-                            // server-side session keeps running and can be
-                            // reattached with --resume.
-                            crate::logging::warn(
-                                "Terminal input closed and controlling terminal is gone; exiting orphaned client",
-                            );
-                            self.should_quit = true;
-                        } else {
-                            tokio::time::sleep(redraw_period).await;
-                        }
-                    }
-                    _ = status_spinner_interval.tick(), if status_spinner_renderer.spinner_only_available(&self) => {
-                        super::wake_stats::note("spinner");
-                        if !status_spinner_renderer.draw_status_spinner_only(&self, &mut terminal)? {
-                            needs_redraw = true;
-                        }
-                    }
-                    _ = redraw_interval.tick() => {
-                        super::wake_stats::note("tick");
-                        needs_redraw |= remote::handle_tick(&mut self, &mut remote_conn).await;
-                    }
-                    _ = async {
-                        match deferred_redraw_at {
-                            Some(at) => tokio::time::sleep_until(at).await,
-                            None => futures::future::pending::<()>().await,
-                        }
-                    } => {
-                        super::wake_stats::note("deferred_redraw");
-                        deferred_redraw_at = None;
-                    }
-                    event = remote_conn.next_event() => {
-                        match &event {
-                            crate::tui::backend::RemoteRead::Event(event) => super::wake_stats::note_debug("server", event),
-                            crate::tui::backend::RemoteRead::Disconnected(_) => super::wake_stats::note("server:closed"),
-                        }
-                        let (outcome, event_redraw) = remote::handle_remote_event(
-                            &mut self,
-                            &mut terminal,
-                            &mut remote_conn,
-                            &mut remote_state,
-                            event,
-                        )
-                        .await?;
-                        needs_redraw |= event_redraw;
-                        match outcome {
-                            remote::RemoteEventOutcome::Continue => {}
-                            remote::RemoteEventOutcome::Reconnect => continue 'outer,
-                            remote::RemoteEventOutcome::Quit => break 'outer,
-                        }
-                    }
-                    command = async {
-                        match handterm_native_scroll.as_mut() {
-                            Some(native) => native.recv().await,
-                            None => futures::future::pending::<Option<super::handterm_native_scroll::HostToApp>>().await,
-                        }
-                    } => {
-                        if let Some(command) = command {
-                            self.apply_handterm_native_scroll(command);
-                            self.request_full_redraw();
-                            needs_redraw = true;
-                        } else {
-                            handterm_native_scroll = None;
-                        }
-                    }
-                    bus_event = bus_receiver_remote.recv() => {
-                        match &bus_event {
-                            Ok(event) => super::wake_stats::note_debug("bus", event),
-                            Err(_) => super::wake_stats::note("bus:lagged"),
-                        }
-                        needs_redraw |= remote::handle_bus_event(&mut self, &mut remote_conn, bus_event).await;
-                    }
-                }
-            }
-        }
-
-        Ok(RunResult {
-            reload_session: self.reload_requested.take(),
-            rebuild_session: self.rebuild_requested.take(),
-            update_session: self.update_requested.take(),
-            restart_session: self.restart_requested.take(),
-            hibernate_session: self.hibernate_exit_requested.take(),
-            cloud_handoff: self.cloud_handoff_requested.take(),
-            exit_code: self.requested_exit_code,
-            session_id: if self.is_remote {
-                self.remote_session_id.clone()
-            } else {
-                Some(self.session.id.clone())
-            },
         })
     }
 

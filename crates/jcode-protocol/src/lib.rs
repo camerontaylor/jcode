@@ -6,6 +6,7 @@
 //! Socket types:
 //! - Main socket: TUI/client communication with agent
 //! - Agent socket: Inter-agent communication (AI-to-AI)
+#![deny(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +36,9 @@ impl std::fmt::Debug for ProviderOAuthEmail {
     }
 }
 
+pub mod builtin_commands;
+mod screen;
+pub use screen::*;
 mod comm_format;
 pub mod elicitation;
 mod notifications;
@@ -123,6 +127,12 @@ pub struct HistoryBase {
 
 /// Synthetic lazy-window marker used by remote transcript bootstraps.
 pub const RECENT_HISTORY_MARKER_PREFIX: &str = "Earlier remote history - ";
+
+/// `Pong.capabilities` entry of servers that accept `Request::ClientFocus`.
+pub const CLIENT_FOCUS_CAPABILITY: &str = "client_focus";
+
+/// The daemon distinguishes videos from still images in MIME-tagged `images` pairs.
+pub const VIDEO_INPUT_CAPABILITY: &str = "video_input.v1";
 
 impl HistoryBase {
     /// Request a bounded initial view. Older servers ignore this hint and
@@ -286,22 +296,8 @@ pub struct SessionActivitySnapshot {
     pub current_tool_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TokenUsageTotals {
-    /// Sum of full prompt sizes for requests with cache telemetry. None means
-    /// legacy records lack per-request accounting, not that the total is zero.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_prompt_tokens: Option<u64>,
-    pub messages_with_token_usage: usize,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    /// Input tokens from requests where the provider reported cache telemetry.
-    /// This may be lower than `input_tokens` for providers or older sessions that
-    /// did not expose cache-read/cache-write fields.
-    pub cache_reported_input_tokens: u64,
-    pub cache_read_input_tokens: u64,
-    pub cache_creation_input_tokens: u64,
-}
+mod usage;
+pub use usage::{TokenUsageTotals, UsagePricingStatus};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
@@ -709,7 +705,7 @@ pub struct SwarmMemberRuntime {
     /// sessions that have not emitted live telemetry. Never session totals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_status: Option<SwarmLiveStatus>,
-    /// Foreground blocking operation or completely blocked todo pause. A display reason,
+    /// Foreground blocking operation or user-authorization todo pause. A display reason,
     /// not an automatically waking durable dependency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_reason: Option<String>,
@@ -789,6 +785,22 @@ pub struct SwarmLiveStatus {
     pub stream_message_ended: bool,
 }
 
+/// Prefix marking a `StatusDetail` as a post-response turn step (the work the
+/// server does between a provider `MessageEnd` and the turn's terminal event).
+/// Clients show the step itself instead of a vague "finalizing" label.
+pub const TURN_STEP_DETAIL_PREFIX: &str = "turn-step: ";
+
+pub fn turn_step_detail(step: &str) -> String {
+    format!("{TURN_STEP_DETAIL_PREFIX}{step}")
+}
+
+pub fn parse_turn_step_detail(detail: &str) -> Option<&str> {
+    detail
+        .strip_prefix(TURN_STEP_DETAIL_PREFIX)
+        .map(str::trim)
+        .filter(|step| !step.is_empty())
+}
+
 /// One compact todo entry crossing the swarm status boundary. Only the
 /// display essentials travel; full todo metadata stays in the owning session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -842,7 +854,8 @@ impl Request {
     pub fn id(&self) -> u64 {
         match self {
             Request::RuntimeCommand { id, .. } | Request::ElicitationResponse { id, .. } => *id,
-            Request::ConfigureTools { id, .. }
+            Request::ScreenContext { id, .. }
+            | Request::ConfigureTools { id, .. }
             | Request::ListTools { id }
             | Request::ToolResult { id, .. } => *id,
             Request::Message { id, .. } => *id,
@@ -856,6 +869,7 @@ impl Request {
             Request::Ping { id } => *id,
             Request::GetState { id } => *id,
             Request::GetTodos { id } => *id,
+            Request::ClientFocus { id, .. } => *id,
             Request::DebugCommand { id, .. } => *id,
             Request::ClientDebugCommand { id, .. } => *id,
             Request::ClientDebugResponse { id, .. } => *id,
@@ -992,6 +1006,23 @@ pub fn encode_event(event: &ServerEvent) -> String {
     let mut json = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string());
     json.push('\n');
     json
+}
+
+/// Encode the same newline-terminated JSON as [`encode_event`], reusing storage
+/// for ordinary streaming events. Oversized snapshots are not retained on the
+/// next call. Callers should also release buffers over 64 KiB after writing to
+/// avoid retaining a large final snapshot while the connection is idle.
+pub fn encode_event_into(event: &ServerEvent, buffer: &mut Vec<u8>) {
+    if buffer.capacity() > 64 * 1024 {
+        *buffer = Vec::new();
+    } else {
+        buffer.clear();
+    }
+    if serde_json::to_writer(&mut *buffer, event).is_err() {
+        buffer.clear();
+        buffer.extend_from_slice(b"{}");
+    }
+    buffer.push(b'\n');
 }
 
 /// Decode a request from a JSON string.

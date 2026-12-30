@@ -22,11 +22,30 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildModelPriceReport } from "./model-price-report.mjs";
+import { buildModelPriceReport, COVERAGE_SQL } from "./model-price-report.mjs";
 import {
   CATALOG_URL, PRICE_UPSERT_GUARD_SQL, buildPriceIndex, observedLabelsSql, usageLabelsSql, resolvePriceRows,
 } from "../src/model-pricing.js";
 const DB = "jcode-telemetry";
+
+// D1 sheds load with error 7429 when its ten-second resource window is full,
+// which is routine while a dashboard recompute is running. Every statement
+// here is a read or an idempotent upsert, so wait out the window and retry.
+function wrangler(argv) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return execFileSync("npx", argv, {
+        encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      const detail = [err?.stdout, err?.stderr, err?.message].filter(Boolean).join("\n");
+      if (attempt >= 5 || !/\b7429\b|is overloaded/i.test(detail)) throw err;
+      const waitMs = 12000 * (attempt + 1);
+      console.warn(`D1 overloaded; retrying in ${waitMs / 1000}s (attempt ${attempt + 2}/6)`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+    }
+  }
+}
 
 const args = process.argv.slice(2);
 const dryRun = args.includes("--dry-run");
@@ -49,22 +68,14 @@ function runWranglerFile(sqlText, label) {
   const dir = mkdtempSync(join(tmpdir(), "model-prices-"));
   const file = join(dir, `${label}.sql`);
   writeFileSync(file, sqlText);
-  const out = execFileSync(
-    "npx",
-    ["wrangler", "d1", "execute", DB, "--remote", "--json", `--file=${file}`],
-    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
-  );
+  const out = wrangler(["wrangler", "d1", "execute", DB, "--remote", "--json", `--file=${file}`]);
   return out;
 }
 
 // Reads must use `--command`: the `--file` import path reports only
 // rows-read/rows-written counters and discards the actual result set.
 function queryRows(sql) {
-  const raw = execFileSync(
-    "npx",
-    ["wrangler", "d1", "execute", DB, "--remote", "--json", "--command", sql],
-    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
-  );
+  const raw = wrangler(["wrangler", "d1", "execute", DB, "--remote", "--json", "--command", sql]);
   const start = raw.indexOf("[");
   if (start < 0) throw new Error(`unexpected wrangler output:\n${raw}`);
   const parsed = JSON.parse(raw.slice(start));
@@ -86,6 +97,7 @@ async function main() {
   if (!response.ok) throw new Error(`models.dev returned ${response.status}`);
   const catalog = await response.json();
   const index = buildPriceIndex(catalog);
+  if (index.size < 100) throw new Error(`models.dev catalog too small (${index.size} ids)`);
   console.log(`Indexed ${index.size} priced model ids.`);
 
   console.log(`Reading model labels observed in the last ${days} days ...`);
@@ -108,20 +120,19 @@ async function main() {
   console.log(`Found ${observed.length} model/provider label pairs.`);
 
   const rows = resolvePriceRows(observed, index);
-  const unpriced = [...rows.values()].filter((r) => r.kind === "unpriced");
+  const matched = [...rows.values()].filter((r) => r.kind === "catalog" || r.kind === "free");
 
   const statements = [...rows.values()].map(
     (r) =>
       `INSERT INTO model_prices (model, source_model, source_provider, input_usd_per_mtok, output_usd_per_mtok, cache_read_usd_per_mtok, cache_write_usd_per_mtok, input_includes_cache_read, price_kind, updated_at) VALUES (${sqlStr(r.model)}, ${sqlStr(r.sourceModel)}, ${sqlStr(r.sourceProvider)}, ${sqlNum(r.input)}, ${sqlNum(r.output)}, ${sqlNum(r.cacheRead)}, ${sqlNum(r.cacheWrite)}, ${r.cacheInclusive}, ${sqlStr(r.kind)}, datetime('now')) ON CONFLICT(model) DO UPDATE SET source_model=excluded.source_model, source_provider=excluded.source_provider, input_usd_per_mtok=excluded.input_usd_per_mtok, output_usd_per_mtok=excluded.output_usd_per_mtok, cache_read_usd_per_mtok=excluded.cache_read_usd_per_mtok, cache_write_usd_per_mtok=excluded.cache_write_usd_per_mtok, input_includes_cache_read=excluded.input_includes_cache_read, price_kind=excluded.price_kind, updated_at=datetime('now') WHERE ${PRICE_UPSERT_GUARD_SQL};`,
   );
 
-  // A label can occur under multiple providers. Pricing is keyed by label, but
-  // coverage must count every observed pair, not just its first occurrence.
-  const report = buildModelPriceReport(observed, rows);
+  const canonical = queryRows(COVERAGE_SQL.replace("?", `'-${days} days'`));
+  const report = buildModelPriceReport(canonical, rows);
   const coverage = report.matched_token_pct;
   console.log(
-    `Priced ${rows.size - unpriced.length}/${rows.size} labels; ` +
-      `reported-token coverage ${coverage === null ? "n/a" : coverage.toFixed(2) + "%"}.`,
+    `Matched ${matched.length}/${rows.size} labels; ` +
+      `v2 fully priced token coverage ${coverage === null ? "n/a" : coverage.toFixed(2) + "%"}.`,
   );
   if (report.unpriced.length) {
     console.log("Top unpriced labels by tokens:");

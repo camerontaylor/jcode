@@ -1,81 +1,7 @@
 use super::*;
 
-#[test]
-fn conifer_static_fallback_preserves_catalog_except_unverified_together_alias() {
-    let profile = openai_compatible_profile_by_id("conifer").expect("Conifer profile");
-    let models = openai_compatible_profile_static_models(profile);
-
-    assert_eq!(models.len(), 95);
-    assert_eq!(models.first().map(String::as_str), Some("claude-fable-5"));
-    assert_eq!(models.last().map(String::as_str), Some("gemma-3-27b"));
-    assert!(models.iter().any(|model| model == "gpt-5.6-sol"));
-    assert!(models.iter().any(|model| model == "nemotron-3-ultra"));
-    assert!(
-        !models
-            .iter()
-            .any(|model| model == "nemotron-3-ultra-together")
-    );
-    assert_eq!(
-        openai_compatible_profile_context_limit("conifer", "nemotron-3-ultra-together"),
-        None,
-        "an undocumented Together route must not inherit DeepInfra's window"
-    );
-}
-
-#[test]
-fn conifer_context_limits_match_public_catalog_snapshot() {
-    // Exact observations from /v1/catalog, 2026-09-16. Source/hash and refresh
-    // policy are documented in docs/CONIFER_PROVIDER.md (issue #1274).
-    let expected = [
-        ("grok-4.6", 500_000),
-        ("grok-4.5", 500_000),
-        ("grok-4.3", 1_000_000),
-        ("seed-2.0-pro", 256_000),
-        ("seed-2.0-code", 256_000),
-        ("seed-2.0-mini", 256_000),
-        ("step-3.7-flash", 262_144),
-        ("step-3.7-flash-novita", 262_144),
-        ("hy3", 262_144),
-        ("hy3-tencent", 262_144),
-        ("hy3-novita", 262_144),
-        ("ling-3.0-flash", 131_072),
-        ("inkling", 524_288),
-        ("inkling-small", 524_288),
-        ("nemotron-3-ultra", 262_144),
-        ("nemotron-3-super-120b", 262_144),
-        ("nemotron-3.5-lightning", 262_144),
-        ("mistral-large-latest", 256_000),
-        ("mistral-medium-latest", 256_000),
-        ("mistral-small-latest", 256_000),
-        ("command-a-cohere", 256_000),
-        ("llama-4-maverick", 1_048_576),
-        ("llama-4-scout", 327_680),
-        ("gemma-4-31b", 128_000),
-    ];
-    let limits = openai_compatible_profile_static_context_limits(CONIFER_PROFILE);
-    for (model, limit) in expected {
-        assert_eq!(limits.get(model), Some(&limit), "{model}");
-        assert_eq!(
-            openai_compatible_profile_context_limit(" CONIFER ", &model.to_uppercase()),
-            Some(limit),
-            "{model}"
-        );
-        assert_eq!(
-            openai_compatible_profile_context_limit("openrouter", model),
-            jcode_provider_core::models::open_weight_family_context_limit(model),
-            "Conifer metadata must not leak into other profiles: {model}"
-        );
-    }
-    assert_eq!(
-        openai_compatible_profile_context_limit("conifer", "grok-4.6-unknown"),
-        None
-    );
-    assert_eq!(
-        openai_compatible_profile_context_limit("conifer", "kimi-k3"),
-        jcode_provider_core::models::open_weight_family_context_limit("kimi-k3"),
-        "existing shared family fallback must remain intact"
-    );
-}
+#[path = "provider_catalog/model_ranking_tests.rs"]
+mod model_ranking_tests;
 
 struct EnvGuard {
     vars: Vec<(String, Option<String>)>,
@@ -85,7 +11,7 @@ impl EnvGuard {
     fn save(keys: &[&str]) -> Self {
         let vars = keys
             .iter()
-            .map(|key| (key.to_string(), std::env::var(key).ok()))
+            .map(|key| (key.to_string(), jcode_env::var(key).ok()))
             .collect();
         Self { vars }
     }
@@ -465,42 +391,42 @@ fn auth_profile_env_application_flushes_stale_openrouter_catalog_state() {
     force_apply_openai_compatible_profile_env(Some(CEREBRAS_PROFILE));
 
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_API_BASE").as_deref(),
+        jcode_env::var("JCODE_OPENROUTER_API_BASE").as_deref(),
         Ok("https://api.cerebras.ai/v1")
     );
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_API_KEY_NAME").as_deref(),
+        jcode_env::var("JCODE_OPENROUTER_API_KEY_NAME").as_deref(),
         Ok("CEREBRAS_API_KEY")
     );
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_ENV_FILE").as_deref(),
+        jcode_env::var("JCODE_OPENROUTER_ENV_FILE").as_deref(),
         Ok("cerebras.env")
     );
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_CACHE_NAMESPACE").as_deref(),
+        jcode_env::var("JCODE_OPENROUTER_CACHE_NAMESPACE").as_deref(),
         Ok("cerebras")
     );
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_PROVIDER_FEATURES").as_deref(),
+        jcode_env::var("JCODE_OPENROUTER_PROVIDER_FEATURES").as_deref(),
         Ok("0")
     );
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_TRANSPORT_STATE").as_deref(),
+        jcode_env::var("JCODE_OPENROUTER_TRANSPORT_STATE").as_deref(),
         Ok("direct-api-key")
     );
-    assert!(std::env::var_os("JCODE_OPENROUTER_ALLOW_NO_AUTH").is_none());
-    assert!(std::env::var_os("JCODE_OPENROUTER_MODEL_CATALOG").is_none());
-    assert!(std::env::var_os("JCODE_OPENROUTER_MODEL").is_none());
-    assert!(std::env::var_os("JCODE_OPENROUTER_AUTH_HEADER").is_none());
-    assert!(std::env::var_os("JCODE_OPENROUTER_AUTH_HEADER_NAME").is_none());
-    assert!(std::env::var_os("JCODE_OPENROUTER_DYNAMIC_BEARER_PROVIDER").is_none());
-    assert!(std::env::var_os("JCODE_OPENROUTER_PROVIDER").is_none());
-    assert!(std::env::var_os("JCODE_OPENROUTER_NO_FALLBACK").is_none());
-    assert!(std::env::var_os("JCODE_NAMED_PROVIDER_PROFILE").is_none());
-    assert!(std::env::var_os("JCODE_PROVIDER_PROFILE_ACTIVE").is_none());
-    assert!(std::env::var_os("JCODE_PROVIDER_PROFILE_NAME").is_none());
+    assert!(jcode_env::var_os("JCODE_OPENROUTER_ALLOW_NO_AUTH").is_none());
+    assert!(jcode_env::var_os("JCODE_OPENROUTER_MODEL_CATALOG").is_none());
+    assert!(jcode_env::var_os("JCODE_OPENROUTER_MODEL").is_none());
+    assert!(jcode_env::var_os("JCODE_OPENROUTER_AUTH_HEADER").is_none());
+    assert!(jcode_env::var_os("JCODE_OPENROUTER_AUTH_HEADER_NAME").is_none());
+    assert!(jcode_env::var_os("JCODE_OPENROUTER_DYNAMIC_BEARER_PROVIDER").is_none());
+    assert!(jcode_env::var_os("JCODE_OPENROUTER_PROVIDER").is_none());
+    assert!(jcode_env::var_os("JCODE_OPENROUTER_NO_FALLBACK").is_none());
+    assert!(jcode_env::var_os("JCODE_NAMED_PROVIDER_PROFILE").is_none());
+    assert!(jcode_env::var_os("JCODE_PROVIDER_PROFILE_ACTIVE").is_none());
+    assert!(jcode_env::var_os("JCODE_PROVIDER_PROFILE_NAME").is_none());
     assert_ne!(
-        std::env::var("JCODE_OPENROUTER_STATIC_MODELS")
+        jcode_env::var("JCODE_OPENROUTER_STATIC_MODELS")
             .ok()
             .as_deref(),
         Some("stale-openrouter-only-model")
@@ -707,7 +633,7 @@ fn named_anthropic_compatible_profile_maps_endpoint_auth_headers_and_model() {
         "JCODE_ANTHROPIC_MODEL",
         "JCODE_RUNTIME_PROVIDER",
     ]);
-    let previous_home = std::env::var_os("JCODE_HOME");
+    let previous_home = jcode_env::var_os("JCODE_HOME");
     let temp = tempfile::TempDir::new().expect("tempdir");
     crate::env::set_var("JCODE_HOME", temp.path());
     crate::config::Config::invalidate_cache();
@@ -737,25 +663,25 @@ fn named_anthropic_compatible_profile_maps_endpoint_auth_headers_and_model() {
 
     apply_named_provider_profile_env("corporate-claude").expect("apply Anthropic profile");
     assert_eq!(
-        std::env::var("JCODE_ANTHROPIC_API_BASE").ok().as_deref(),
+        jcode_env::var("JCODE_ANTHROPIC_API_BASE").ok().as_deref(),
         Some("https://gateway.example.com/anthropic/v1")
     );
     assert_eq!(
-        std::env::var("JCODE_ANTHROPIC_API_KEY_NAME")
+        jcode_env::var("JCODE_ANTHROPIC_API_KEY_NAME")
             .ok()
             .as_deref(),
         Some("CORPORATE_CLAUDE_TOKEN")
     );
     assert_eq!(
-        std::env::var("JCODE_ANTHROPIC_AUTH").ok().as_deref(),
+        jcode_env::var("JCODE_ANTHROPIC_AUTH").ok().as_deref(),
         Some("bearer")
     );
     assert_eq!(
-        std::env::var("JCODE_ANTHROPIC_MODEL").ok().as_deref(),
+        jcode_env::var("JCODE_ANTHROPIC_MODEL").ok().as_deref(),
         Some("claude-custom")
     );
     let headers: std::collections::BTreeMap<String, String> = serde_json::from_str(
-        &std::env::var("JCODE_ANTHROPIC_HEADERS").expect("custom headers env"),
+        &jcode_env::var("JCODE_ANTHROPIC_HEADERS").expect("custom headers env"),
     )
     .expect("headers JSON");
     assert_eq!(
@@ -763,7 +689,7 @@ fn named_anthropic_compatible_profile_maps_endpoint_auth_headers_and_model() {
         Some("tenant-42")
     );
     assert_eq!(
-        std::env::var("JCODE_RUNTIME_PROVIDER").ok().as_deref(),
+        jcode_env::var("JCODE_RUNTIME_PROVIDER").ok().as_deref(),
         Some("anthropic-api")
     );
 
@@ -818,57 +744,57 @@ fn named_provider_profile_maps_to_openai_compatible_runtime_env() {
     apply_named_provider_profile_env_from_config("my-gateway", &cfg).expect("apply profile");
 
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_API_BASE").ok().as_deref(),
+        jcode_env::var("JCODE_OPENROUTER_API_BASE").ok().as_deref(),
         Some("https://llm.example.com/v1")
     );
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_API_KEY_NAME")
+        jcode_env::var("JCODE_OPENROUTER_API_KEY_NAME")
             .ok()
             .as_deref(),
         Some("MY_GATEWAY_API_KEY")
     );
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_PROVIDER_FEATURES")
+        jcode_env::var("JCODE_OPENROUTER_PROVIDER_FEATURES")
             .ok()
             .as_deref(),
         Some("0")
     );
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_TRANSPORT_STATE")
+        jcode_env::var("JCODE_OPENROUTER_TRANSPORT_STATE")
             .ok()
             .as_deref(),
         Some("direct-api-key")
     );
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_MODEL_CATALOG")
+        jcode_env::var("JCODE_OPENROUTER_MODEL_CATALOG")
             .ok()
             .as_deref(),
         Some("0")
     );
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_MODEL").ok().as_deref(),
+        jcode_env::var("JCODE_OPENROUTER_MODEL").ok().as_deref(),
         Some("opaque/model@id")
     );
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_STATIC_MODELS")
+        jcode_env::var("JCODE_OPENROUTER_STATIC_MODELS")
             .ok()
             .as_deref(),
         Some("opaque/model@id\nanother-local-id")
     );
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_AUTH_HEADER")
+        jcode_env::var("JCODE_OPENROUTER_AUTH_HEADER")
             .ok()
             .as_deref(),
         Some("api-key")
     );
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_AUTH_HEADER_NAME")
+        jcode_env::var("JCODE_OPENROUTER_AUTH_HEADER_NAME")
             .ok()
             .as_deref(),
         Some("x-api-key")
     );
     assert_eq!(
-        std::env::var("JCODE_NAMED_PROVIDER_PROFILE")
+        jcode_env::var("JCODE_NAMED_PROVIDER_PROFILE")
             .ok()
             .as_deref(),
         Some("my-gateway")
@@ -902,13 +828,13 @@ fn named_provider_inline_api_key_is_private_runtime_fallback() {
     apply_named_provider_profile_env_from_config("my-gateway", &cfg).expect("apply profile");
 
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_API_KEY_NAME")
+        jcode_env::var("JCODE_OPENROUTER_API_KEY_NAME")
             .ok()
             .as_deref(),
         Some("JCODE_PROVIDER_MY_GATEWAY_API_KEY")
     );
     assert_eq!(
-        std::env::var("JCODE_PROVIDER_MY_GATEWAY_API_KEY")
+        jcode_env::var("JCODE_PROVIDER_MY_GATEWAY_API_KEY")
             .ok()
             .as_deref(),
         Some("inline-secret")
@@ -1113,166 +1039,6 @@ fn load_api_key_accepts_legacy_zai_key_name() {
     );
 }
 
-#[test]
-fn quality_tier_ranks_flagship_above_bare_above_cheap() {
-    // Flagship-marked ids (max/pro/opus/coder/large/huge-param) -> tier 2.
-    assert_eq!(openai_compatible_model_quality_tier("qwen3-max"), 2);
-    assert_eq!(openai_compatible_model_quality_tier("claude-opus-4-8"), 2);
-    assert_eq!(openai_compatible_model_quality_tier("qwen3-coder-480b"), 2);
-    assert_eq!(openai_compatible_model_quality_tier("glm-4.6-pro"), 2);
-    assert_eq!(
-        openai_compatible_model_quality_tier("llama-3.1-405b-instruct"),
-        2
-    );
-
-    // Bare frontier ids (no tier marker) -> tier 1.
-    assert_eq!(openai_compatible_model_quality_tier("gpt-5.5"), 1);
-    assert_eq!(openai_compatible_model_quality_tier("minimax-m2.7"), 1);
-    assert_eq!(openai_compatible_model_quality_tier("kimi-k2.5"), 1);
-    assert_eq!(openai_compatible_model_quality_tier("glm-4.6"), 1);
-
-    // Cheap/small/fast-marked ids -> tier 0.
-    assert_eq!(openai_compatible_model_quality_tier("gpt-5.5-mini"), 0);
-    assert_eq!(openai_compatible_model_quality_tier("deepseek-v4-flash"), 0);
-    assert_eq!(openai_compatible_model_quality_tier("glm-4.6-air"), 0);
-    assert_eq!(
-        openai_compatible_model_quality_tier("llama-3.1-8b-instant"),
-        0
-    );
-    assert_eq!(openai_compatible_model_quality_tier("claude-haiku-4-5"), 0);
-
-    // Brand names that merely *contain* a marker substring must NOT trip the
-    // whole-token matcher: `minimax` is not `mini`/`max`.
-    assert_eq!(openai_compatible_model_quality_tier("minimax-m2.7"), 1);
-
-    // Flagship marker beats a co-occurring size token.
-    assert_eq!(
-        openai_compatible_model_quality_tier("qwen3-coder-30b-a3b"),
-        2
-    );
-}
-
-#[test]
-fn newest_release_picker_prefers_strongest_tier_over_newest_cheap() {
-    use jcode_provider_openrouter::ModelInfo;
-    let _lock = crate::storage::lock_test_env();
-    let _env = EnvGuard::save(&["JCODE_HOME"]);
-    let temp = tempfile::tempdir().expect("tempdir");
-    crate::env::set_var("JCODE_HOME", temp.path());
-
-    let mk = |id: &str, created: u64| ModelInfo {
-        id: id.to_string(),
-        name: String::new(),
-        context_length: None,
-        pricing: Default::default(),
-        created: Some(created),
-        ..Default::default()
-    };
-
-    // A heterogeneous proxy catalog (like OpenCode Zen): the NEWEST model is a
-    // cheap `*-flash`, but a slightly older flagship-marked model exists. The
-    // picker must choose the flagship, not the newest-cheap.
-    jcode_provider_openrouter::save_disk_cache_with_source_for_namespace(
-        "deepseek",
-        &[
-            mk("deepseek-v4-flash", 1_900_000_000), // newest, but cheap tier
-            mk("deepseek-v4", 1_850_000_000),       // bare frontier
-            mk("deepseek-v4-coder", 1_800_000_000), // flagship tier, oldest
-        ],
-        Some("https://api.deepseek.com"),
-    );
-
-    assert_eq!(
-        newest_released_model_for_openai_compatible_profile("deepseek").as_deref(),
-        Some("deepseek-v4-coder"),
-        "a flagship-marked model must win over a newer cheap/flash sibling"
-    );
-}
-
-/// The default-model ranking is memoized per catalog content (each provider
-/// fork resolves it). A rewritten catalog must take effect immediately, even
-/// within the same second, and repeated calls must keep returning the answer.
-#[test]
-fn newest_release_picker_memo_follows_catalog_changes() {
-    use jcode_provider_openrouter::ModelInfo;
-    let _lock = crate::storage::lock_test_env();
-    let _env = EnvGuard::save(&["JCODE_HOME"]);
-    let temp = tempfile::tempdir().expect("tempdir");
-    crate::env::set_var("JCODE_HOME", temp.path());
-
-    let mk = |id: &str, created: u64| ModelInfo {
-        id: id.to_string(),
-        name: String::new(),
-        context_length: None,
-        pricing: Default::default(),
-        created: Some(created),
-        ..Default::default()
-    };
-    let save = |models: &[ModelInfo]| {
-        jcode_provider_openrouter::save_disk_cache_with_source_for_namespace(
-            "deepseek",
-            models,
-            Some("https://api.deepseek.com"),
-        )
-    };
-
-    save(&[
-        mk("deepseek-v3", 1_700_000_000),
-        mk("deepseek-v4", 1_900_000_000),
-    ]);
-    for _ in 0..3 {
-        assert_eq!(
-            newest_released_model_for_openai_compatible_profile("deepseek").as_deref(),
-            Some("deepseek-v4")
-        );
-    }
-
-    save(&[
-        mk("deepseek-v4", 1_900_000_000),
-        mk("deepseek-v5", 1_950_000_000),
-    ]);
-    assert_eq!(
-        newest_released_model_for_openai_compatible_profile("deepseek").as_deref(),
-        Some("deepseek-v5"),
-        "a newer catalog must not be answered from the old memo entry"
-    );
-}
-
-#[test]
-fn newest_release_picker_uses_recency_within_a_tier() {
-    use jcode_provider_openrouter::ModelInfo;
-    let _lock = crate::storage::lock_test_env();
-    let _env = EnvGuard::save(&["JCODE_HOME"]);
-    let temp = tempfile::tempdir().expect("tempdir");
-    crate::env::set_var("JCODE_HOME", temp.path());
-
-    let mk = |id: &str, created: u64| ModelInfo {
-        id: id.to_string(),
-        name: String::new(),
-        context_length: None,
-        pricing: Default::default(),
-        created: Some(created),
-        ..Default::default()
-    };
-
-    // All same (bare frontier) tier: recency decides.
-    jcode_provider_openrouter::save_disk_cache_with_source_for_namespace(
-        "deepseek",
-        &[
-            mk("deepseek-v3", 1_700_000_000),
-            mk("deepseek-v4", 1_900_000_000), // newest within the same tier
-            mk("deepseek-v3.1", 1_800_000_000),
-        ],
-        Some("https://api.deepseek.com"),
-    );
-
-    assert_eq!(
-        newest_released_model_for_openai_compatible_profile("deepseek").as_deref(),
-        Some("deepseek-v4"),
-        "within one quality tier the newest release should win"
-    );
-}
-
 /// Exhaustiveness guard: every model shipped in a profile's static catalog must
 /// resolve to a concrete context window. Open-weight gateways frequently omit
 /// `context_length` from `/v1/models`, so a missing entry here means that model
@@ -1393,14 +1159,14 @@ fn minimax_default_provider_applies_minimax_api_key_env_not_openrouter() {
     apply_openai_compatible_profile_env(selection);
 
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_API_KEY_NAME")
+        jcode_env::var("JCODE_OPENROUTER_API_KEY_NAME")
             .ok()
             .as_deref(),
         Some("MINIMAX_API_KEY"),
         "MiniMax profile must use MINIMAX_API_KEY, not OPENROUTER_API_KEY"
     );
     assert_eq!(
-        std::env::var("JCODE_OPENROUTER_ENV_FILE").ok().as_deref(),
+        jcode_env::var("JCODE_OPENROUTER_ENV_FILE").ok().as_deref(),
         Some("minimax.env"),
         "MiniMax profile must use minimax.env, not openrouter.env"
     );
@@ -1422,3 +1188,6 @@ fn novita_static_models_are_available_before_live_catalog_refresh() {
         assert!(models.iter().any(|candidate| candidate == model));
     }
 }
+
+#[path = "provider_catalog_tests_additional_tests.rs"]
+mod additional_conifer_static_fallback_preserves_catalog_except_unverified_together_alias;

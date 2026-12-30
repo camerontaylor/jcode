@@ -7,6 +7,12 @@ use super::{
     LoginProviderSurfaceOrder, LoginProviderTarget, OpenAiCompatibleProfile,
 };
 
+mod native_compat;
+pub use native_compat::{
+    ANTHROPIC_OPENAI_COMPAT_PROFILE, GEMINI_OPENAI_COMPAT_PROFILE,
+    OPENAI_NATIVE_OPENAI_COMPAT_PROFILE,
+};
+
 pub const OPENCODE_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
     id: "opencode",
     display_name: "OpenCode Zen",
@@ -119,50 +125,6 @@ pub const ORCAROUTER_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile 
     env_file: "orcarouter.env",
     setup_url: "https://www.orcarouter.ai",
     default_model: None,
-    requires_api_key: true,
-};
-
-// Anthropic and OpenAI also expose OpenAI-compatible `/v1/chat/completions`
-// endpoints, so they can be driven by `provider-doctor` /
-// `provider-test-coverage` as OpenAI-compatible profiles. These profile ids
-// alias the native login-provider ids (`anthropic-api`, `openai-api`); auth
-// activation deliberately routes them through the native runtime, while the
-// live HTTP probes hit these hosts (Anthropic needs `x-api-key` +
-// `anthropic-version`, handled in the probe layer). `default_model` is None so
-// the doctor selects from the live catalog unless `--model` is passed.
-pub const ANTHROPIC_OPENAI_COMPAT_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
-    id: "anthropic-api",
-    display_name: "Anthropic API",
-    api_base: "https://api.anthropic.com/v1",
-    api_key_env: "ANTHROPIC_API_KEY",
-    env_file: "anthropic.env",
-    setup_url: "https://docs.anthropic.com/en/api/openai-sdk",
-    default_model: None,
-    requires_api_key: true,
-};
-
-pub const OPENAI_NATIVE_OPENAI_COMPAT_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
-    id: "openai-api",
-    display_name: "OpenAI API",
-    api_base: "https://api.openai.com/v1",
-    api_key_env: "OPENAI_API_KEY",
-    env_file: "openai.env",
-    setup_url: "https://platform.openai.com/api-keys",
-    default_model: None,
-    requires_api_key: true,
-};
-
-pub const GEMINI_OPENAI_COMPAT_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
-    id: "gemini-api",
-    display_name: "Gemini API",
-    // Google's official OpenAI-compatible surface for the Gemini Developer API.
-    // The `/models` endpoint here returns `models/`-prefixed ids, which the live
-    // probe layer normalizes back to bare model names.
-    api_base: "https://generativelanguage.googleapis.com/v1beta/openai",
-    api_key_env: "GEMINI_API_KEY",
-    env_file: "gemini.env",
-    setup_url: "https://ai.google.dev/gemini-api/docs/openai",
-    default_model: Some("gemini-2.5-flash"),
     requires_api_key: true,
 };
 
@@ -509,7 +471,10 @@ pub const OPENAI_COMPAT_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfi
     requires_api_key: true,
 };
 
-pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 45] = [
+// Give the two borrowed catalogs a single address. As const arrays they
+// were materialized by multiple codegen units, so loading the executable
+// dirtied a separate set of relocated pointers for every copy, per process.
+pub(crate) static OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 45] = [
     OPENCODE_PROFILE,
     OPENCODE_GO_PROFILE,
     ZAI_PROFILE,
@@ -1183,15 +1148,18 @@ pub const COPILOT_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescrip
 
 pub const GEMINI_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
     id: "gemini",
-    display_name: "Google Gemini",
+    display_name: "Gemini Code Assist (Cloud)",
     auth_kind: LoginProviderAuthKind::OAuth,
     auth_state_key: LoginProviderAuthStateKey::Gemini,
     auth_status_method: "OAuth",
-    aliases: &[],
-    menu_detail: "Google Gemini Code Assist OAuth login",
+    aliases: &["gemini-code-assist"],
+    menu_detail: "Paid Code Assist Standard/Enterprise (needs GOOGLE_CLOUD_PROJECT)",
     recommended: false,
     target: LoginProviderTarget::Gemini,
-    order: LoginProviderSurfaceOrder::new(Some(13), Some(11), Some(4), Some(11), Some(13)),
+    // Hidden from CLI/TUI login pickers: Google retired Code Assist for individuals,
+    // so personal accounts use Antigravity. Still reachable via `--provider gemini`,
+    // auto-init, and auth status so paid Cloud users and existing logins keep working.
+    order: LoginProviderSurfaceOrder::new(None, None, Some(4), Some(11), Some(13)),
 };
 
 pub const GEMINI_API_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
@@ -1214,15 +1182,15 @@ pub const GEMINI_API_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDesc
 
 pub const ANTIGRAVITY_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
     id: "antigravity",
-    display_name: "Antigravity",
+    display_name: "Google (Antigravity)",
     auth_kind: LoginProviderAuthKind::OAuth,
     auth_state_key: LoginProviderAuthStateKey::Antigravity,
     auth_status_method: "OAuth",
     aliases: &[],
-    menu_detail: "Google Antigravity OAuth login",
+    menu_detail: "Google account, AI Pro/Ultra (Gemini 4, Claude)",
     recommended: false,
     target: LoginProviderTarget::Antigravity,
-    order: LoginProviderSurfaceOrder::new(Some(12), Some(12), None, Some(12), Some(12)),
+    order: LoginProviderSurfaceOrder::new(Some(12), Some(11), None, Some(12), Some(12)),
 };
 
 pub const XIAOMI_MIMO_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
@@ -1290,7 +1258,7 @@ pub const GOOGLE_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescript
     order: LoginProviderSurfaceOrder::new(Some(13), None, None, None, None),
 };
 
-pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 57] = [
+pub(crate) static LOGIN_PROVIDERS: [LoginProviderDescriptor; 57] = [
     AUTO_IMPORT_LOGIN_PROVIDER,
     CLAUDE_LOGIN_PROVIDER,
     ANTHROPIC_API_LOGIN_PROVIDER,

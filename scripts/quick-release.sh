@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Release helper. Every non-dry-run release requires successful exact-SHA CI:
+# Release helper. Tagging requires green platform CI for the exact commit:
 # - --prepare-fast: refresh target/selfdev before the release metadata commit.
 # - --fast-local: package that prepared binary and stage Linux on a draft, then
 #   let CI replace it with portable/signoff assets and add every other platform.
@@ -15,15 +15,22 @@ set -euo pipefail
 #   scripts/quick-release.sh --fast-local v0.5.5  # package it on a draft
 #   scripts/quick-release.sh --prepare-fast-macos v0.5.5
 #   scripts/quick-release.sh --fast-macos-local v0.5.5
-#   scripts/quick-release.sh --remote v0.5.5      # green CI, then tag
+#   scripts/quick-release.sh --remote v0.5.5      # verify CI, then tag
+#   scripts/quick-release.sh --remote --source-commit <full-sha> v0.5.5
 #   scripts/quick-release.sh v0.5.5               # local Linux + macOS draft
 #   scripts/quick-release.sh --dry-run v0.5.5     # standard local build only
 
 MODE="standard"
 DRY_RUN=false
+PINNED_COMMIT=""
 while [[ "${1:-}" == --* ]]; do
     case "$1" in
         --dry-run) DRY_RUN=true ;;
+        --source-commit)
+            [[ $# -ge 2 && -z "$PINNED_COMMIT" && "${2:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "Error: --source-commit requires one full commit SHA." >&2; exit 1; }
+            PINNED_COMMIT="$2"
+            shift
+            ;;
         --fast|--fast-local)
             [[ "$MODE" == "standard" ]] || { echo "Error: release modes cannot be combined." >&2; exit 1; }
             MODE="fast-local"
@@ -50,7 +57,7 @@ while [[ "${1:-}" == --* ]]; do
             ;;
         *)
             echo "Error: Unknown option: $1" >&2
-            echo "Usage: scripts/quick-release.sh [--prepare-fast | --fast-local | --prepare-fast-macos | --fast-macos-local | --remote | --dry-run] <version> [title]" >&2
+            echo "Usage: scripts/quick-release.sh [--prepare-fast | --fast-local | --prepare-fast-macos | --fast-macos-local | --remote | --dry-run] [--source-commit <full-sha>] <version> [title]" >&2
             exit 1
             ;;
     esac
@@ -62,7 +69,14 @@ if $DRY_RUN && [[ "$MODE" == "remote" ]]; then
     exit 1
 fi
 
-VERSION="${1:?Usage: scripts/quick-release.sh [--prepare-fast | --fast-local | --prepare-fast-macos | --fast-macos-local | --remote | --dry-run] <version> [title]}"
+if [[ -n "$PINNED_COMMIT" ]]; then
+    [[ "$MODE" == "remote" && "$PINNED_COMMIT" =~ ^[0-9a-f]{40}$ ]] || {
+        echo "Error: --source-commit requires --remote and a full 40-character commit SHA." >&2
+        exit 1
+    }
+fi
+
+VERSION="${1:?Usage: scripts/quick-release.sh [--prepare-fast | --fast-local | --prepare-fast-macos | --fast-macos-local | --remote | --dry-run] [--source-commit <full-sha>] <version> [title]}"
 TITLE="${2:-$VERSION}"
 VERSION_NUM="${VERSION#v}"
 
@@ -73,6 +87,14 @@ fi
 
 cd "$(git rev-parse --show-toplevel)"
 RELEASE_COMMIT="$(git rev-parse HEAD)"
+if [[ -n "$PINNED_COMMIT" ]]; then
+    RELEASE_COMMIT="$(git rev-parse --verify "$PINNED_COMMIT^{commit}")"
+    [[ "$RELEASE_COMMIT" == "$PINNED_COMMIT" ]] || { echo "Error: --source-commit must identify a commit, not a tag object." >&2; exit 1; }
+    [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]] || {
+        echo "Error: HEAD must match the pinned release source." >&2
+        exit 1
+    }
+fi
 
 # Ad-hoc sign a macOS binary with a stable code-signing identifier. The linker
 # signature otherwise uses cargo's hashed output name, which macOS Tahoe treats
@@ -128,16 +150,9 @@ fi
 
 working_tree_changes="$(git status --porcelain)"
 if [[ -n "$working_tree_changes" ]]; then
-    case "$MODE" in
-        standard|fast-local|prepare-fast|fast-macos-local|prepare-fast-macos)
-            echo "Error: --$MODE requires a clean working tree so the binary matches committed source." >&2
-            printf '%s\n' "$working_tree_changes" >&2
-            exit 1
-            ;;
-        remote)
-            echo "Warning: working-tree changes are not included; only committed HEAD will be tagged."
-            ;;
-    esac
+    echo "Error: --$MODE requires a clean working tree." >&2
+    printf '%s\n' "$working_tree_changes" >&2
+    exit 1
 fi
 
 if [[ "$MODE" == "fast-local" || "$MODE" == "prepare-fast" ]]; then
@@ -168,16 +183,18 @@ elapsed() {
 
 tag_and_push() {
     local head_commit remote_tags remote_commit local_commit repository origin_url package_version
+    local push_urls current_tags
     head_commit="$(git rev-parse HEAD)"
     [[ "$head_commit" == "$RELEASE_COMMIT" ]] || {
         echo "Error: HEAD changed during release preparation. Start again at the intended release commit." >&2
         exit 1
     }
-    if [[ "$MODE" != "remote" && -n "$(git status --porcelain)" ]]; then
+    working_tree_changes="$(git status --porcelain)"
+    if [[ -n "$working_tree_changes" ]]; then
         echo "Error: working tree changed during release preparation." >&2
         exit 1
     fi
-    # Read committed metadata, not a possibly dirty remote-mode working copy.
+    # Read committed metadata from the exact candidate.
     package_version="$(git show "$head_commit:Cargo.toml" | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')"
     [[ "$package_version" == "$VERSION_NUM" ]] || {
         echo "Error: committed package version $package_version does not match requested tag $VERSION." >&2
@@ -201,26 +218,32 @@ tag_and_push() {
         fi
     fi
 
-    # The workflow's publication gate is too late to prevent premature tags.
-    # Check the latest exact-commit main/master push CI run and every mandatory
-    # job before either creating a local tag or touching the remote. Fail fast:
-    # push the release commit first, wait for CI, then rerun this command.
-    echo "▸ Requiring successful exact-SHA CI for $head_commit..."
+    # The release driver owns the wait. Recheck the latest attempt immediately
+    # before tagging so a new dispatch or rerun cannot reuse stale approval.
+    echo "▸ Verifying exact-commit CI for $head_commit..."
     origin_url="$(git remote get-url origin)"
     repository="$(gh repo view "$origin_url" --json nameWithOwner --jq .nameWithOwner)"
-    if ! python3 scripts/check_release_ci.py "$head_commit" --repo "$repository" --timeout 0; then
-        echo "Error: release blocked. Push this commit to main/master and wait for all CI checks to succeed, then retry." >&2
+    python3 scripts/check_release_ci.py "$head_commit" --repo "$repository" --timeout 0
+
+    push_urls="$(git remote get-url --push --all origin)"
+    if [[ "$push_urls" != "$origin_url" || "$(git remote get-url origin)" != "$origin_url" ]]; then
+        echo "Error: CI-verified origin must have exactly one matching push URL." >&2
+        exit 1
+    fi
+    current_tags="$(git ls-remote --tags origin "refs/tags/$VERSION" "refs/tags/$VERSION^{}")"
+    if [[ "$current_tags" != "$remote_tags" ]]; then
+        echo "Error: remote tag changed during CI preflight. Inspect the original run, do not retag." >&2
         exit 1
     fi
     [[ "$(git rev-parse HEAD)" == "$head_commit" ]] || {
         echo "Error: HEAD changed during CI preflight. No tag was pushed." >&2
         exit 1
     }
-    if [[ "$MODE" != "remote" && -n "$(git status --porcelain)" ]]; then
+    working_tree_changes="$(git status --porcelain)"
+    if [[ -n "$working_tree_changes" ]]; then
         echo "Error: working tree changed during CI preflight. No tag was pushed." >&2
         exit 1
     fi
-
     if [[ -n "$remote_tags" ]]; then
         echo "  Remote tag already exists at the CI-verified commit"
         return
@@ -308,13 +331,13 @@ fi
 if [[ "$MODE" == "remote" ]]; then
     tag_and_push
     echo ""
-    echo "=== Remote release triggered in $(elapsed)s ==="
+    echo "=== Remote release tag verified in $(elapsed)s ==="
     if $TAG_PUSHED; then
-        echo "  ✅ Tag pushed; release CI started"
+        echo "  ✅ Tag pushed. Waiting for GitHub to register the release workflow is a separate step."
     else
-        echo "  ✅ Tag already existed at HEAD; release CI was already triggered"
+        echo "  ✅ Tag already existed at the verified source. No new workflow was triggered."
     fi
-    echo "  ⏳ CI will build, sign, checksum, and publish every platform"
+    echo "  Check release.yml for $VERSION at $RELEASE_COMMIT before reporting a release."
     echo ""
     echo "No local build was run. Publication remains gated on the release workflow."
     exit 0

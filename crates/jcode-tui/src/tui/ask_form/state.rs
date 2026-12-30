@@ -375,13 +375,10 @@ impl Form {
             }
             let value = if question.multi {
                 json!(question.selected_values())
+            } else if let Some(confirmed) = &question.confirmed {
+                Value::String(confirmed.clone())
             } else {
-                Value::String(
-                    question
-                        .confirmed
-                        .clone()
-                        .expect("answered single-select has a confirmed value"),
-                )
+                return Err(format!("question {} still needs an answer", index + 1));
             };
             content.insert(question.field.clone(), value);
             if question.other_selected()

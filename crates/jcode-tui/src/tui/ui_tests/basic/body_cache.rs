@@ -15,6 +15,7 @@ fn test_body_cache_state_keeps_multiple_width_entries() {
         swarm_members_signature: 0,
         latex_rendering: crate::config::LatexRenderingMode::Image,
         show_link_urls: false,
+        last_response_age_label: None,
     };
     let key_b = BodyCacheKey {
         width: 41,
@@ -28,7 +29,6 @@ fn test_body_cache_state_keeps_multiple_width_entries() {
 
     let prepared_a = Arc::new(PreparedMessages {
         wrapped_lines: vec![Line::from("a")],
-        wrapped_plain_lines: Arc::new(vec!["a".to_string()]),
         wrapped_copy_offsets: Arc::new(vec![0]),
         raw_plain_lines: Arc::new(Vec::new()),
         wrapped_line_map: Arc::new(Vec::new()),
@@ -44,7 +44,6 @@ fn test_body_cache_state_keeps_multiple_width_entries() {
     });
     let prepared_b = Arc::new(PreparedMessages {
         wrapped_lines: vec![Line::from("b")],
-        wrapped_plain_lines: Arc::new(vec!["b".to_string()]),
         wrapped_copy_offsets: Arc::new(vec![0]),
         raw_plain_lines: Arc::new(Vec::new()),
         wrapped_line_map: Arc::new(Vec::new()),
@@ -119,6 +118,7 @@ fn test_body_cache_state_does_not_reuse_a_different_mermaid_aspect_profile() {
         swarm_members_signature: 0,
         latex_rendering: crate::config::LatexRenderingMode::Image,
         show_link_urls: false,
+        last_response_age_label: None,
     };
     let resized_key = BodyCacheKey {
         messages_version: 2,
@@ -154,10 +154,10 @@ fn test_body_cache_state_evicts_oldest_entries() {
             swarm_members_signature: 0,
             latex_rendering: crate::config::LatexRenderingMode::Image,
             show_link_urls: false,
+            last_response_age_label: None,
         };
         let prepared = Arc::new(PreparedMessages {
             wrapped_lines: vec![Line::from(format!("{idx}"))],
-            wrapped_plain_lines: Arc::new(vec![format!("{idx}")]),
             wrapped_copy_offsets: Arc::new(vec![0]),
             raw_plain_lines: Arc::new(Vec::new()),
             wrapped_line_map: Arc::new(Vec::new()),
@@ -198,6 +198,7 @@ fn test_body_cache_state_accepts_large_single_entry_within_total_budget() {
         swarm_members_signature: 0,
         latex_rendering: crate::config::LatexRenderingMode::Image,
         show_link_urls: false,
+        last_response_age_label: None,
     };
     let prepared = make_prepared_messages_with_content_bytes(3 * 1024 * 1024, "body-large-");
 
@@ -211,6 +212,23 @@ fn test_body_cache_state_accepts_large_single_entry_within_total_budget() {
         .get_exact(&key)
         .expect("expected large body cache entry to be retained");
     assert!(Arc::ptr_eq(&hit, &prepared));
+
+    // A drag through three widths keeps the two most recently used, not all
+    // of the intermediate transcripts that fit under the hard byte ceiling.
+    let cold = BodyCacheKey {
+        width: 110,
+        ..key.clone()
+    };
+    let next = BodyCacheKey {
+        width: 119,
+        ..key.clone()
+    };
+    cache.insert(cold.clone(), prepared.clone(), 60, 0);
+    assert!(cache.get_exact(&key).is_some());
+    cache.insert(next.clone(), prepared, 60, 0);
+    assert!(cache.get_exact(&cold).is_none());
+    assert!(cache.get_exact(&key).is_some());
+    assert!(cache.get_exact(&next).is_some());
 }
 
 #[test]
@@ -230,6 +248,7 @@ fn test_body_cache_state_retains_oversized_hot_entry() {
         swarm_members_signature: 0,
         latex_rendering: crate::config::LatexRenderingMode::Image,
         show_link_urls: false,
+        last_response_age_label: None,
     };
     let prepared = make_oversized_prepared_messages("body-oversized-");
 
@@ -263,6 +282,7 @@ fn test_body_cache_state_keeps_two_oversized_width_entries_hot() {
         swarm_members_signature: 0,
         latex_rendering: crate::config::LatexRenderingMode::Image,
         show_link_urls: false,
+        last_response_age_label: None,
     };
     let key_b = BodyCacheKey {
         width: 139,
@@ -303,6 +323,7 @@ fn test_body_cache_state_uses_oversized_hot_entry_as_incremental_base() {
         swarm_members_signature: 0,
         latex_rendering: crate::config::LatexRenderingMode::Image,
         show_link_urls: false,
+        last_response_age_label: None,
     };
     let prepared = make_oversized_prepared_messages("body-oversized-base-");
 
@@ -353,10 +374,6 @@ fn test_build_body_from_base_rerenders_stale_mermaid_pending_tail() {
     base.wrapped_lines.insert(
         placeholder_line_idx,
         Line::from(markdown::MERMAID_PENDING_PLACEHOLDER_TEXT),
-    );
-    Arc::make_mut(&mut base.wrapped_plain_lines).insert(
-        placeholder_line_idx,
-        markdown::MERMAID_PENDING_PLACEHOLDER_TEXT.to_string(),
     );
     Arc::make_mut(&mut base.wrapped_copy_offsets).insert(placeholder_line_idx, 0);
     Arc::make_mut(&mut base.wrapped_line_map).insert(
@@ -460,7 +477,9 @@ fn test_prepare_body_swarm_await_wake_is_not_a_numbered_prompt() {
                 .map(extract_line_text)
                 .collect::<Vec<_>>()
                 .join("\n");
-            assert!(text.contains("🐝 ✓ 1/1"), "{text}");
+            assert!(!text.contains("🐝 Swarm await"), "{text}");
+            assert!(text.contains("1› first prompt"), "{text}");
+            assert!(text.contains("2› second prompt"), "{text}");
             assert!(!text.contains("worker transcript"), "{text}");
             assert!(!text.contains("Swarm await finished"), "{text}");
             assert_eq!(prepared.user_prompt_texts.len(), 2);
@@ -582,6 +601,7 @@ fn test_full_prep_cache_state_keeps_multiple_width_entries() {
         latex_rendering: crate::config::LatexRenderingMode::Image,
         show_link_urls: false,
         inline_images_visible: true,
+        last_response_age_label: None,
     };
     let key_b = FullPrepCacheKey {
         width: 39,
@@ -595,7 +615,6 @@ fn test_full_prep_cache_state_keeps_multiple_width_entries() {
 
     let prepared_a = make_prepared_chat_frame(Arc::new(PreparedMessages {
         wrapped_lines: vec![Line::from("a")],
-        wrapped_plain_lines: Arc::new(vec!["a".to_string()]),
         wrapped_copy_offsets: Arc::new(vec![0]),
         raw_plain_lines: Arc::new(Vec::new()),
         wrapped_line_map: Arc::new(Vec::new()),
@@ -611,7 +630,6 @@ fn test_full_prep_cache_state_keeps_multiple_width_entries() {
     }));
     let prepared_b = make_prepared_chat_frame(Arc::new(PreparedMessages {
         wrapped_lines: vec![Line::from("b")],
-        wrapped_plain_lines: Arc::new(vec!["b".to_string()]),
         wrapped_copy_offsets: Arc::new(vec![0]),
         raw_plain_lines: Arc::new(Vec::new()),
         wrapped_line_map: Arc::new(Vec::new()),
@@ -684,6 +702,7 @@ fn test_full_prep_cache_state_does_not_reuse_a_different_mermaid_aspect_profile(
         swarm_members_signature: 0,
         latex_rendering: crate::config::LatexRenderingMode::Image,
         show_link_urls: false,
+        last_response_age_label: None,
     };
     let resized_key = FullPrepCacheKey {
         mermaid_aspect_bucket: Some(2500),
@@ -721,10 +740,10 @@ fn test_full_prep_cache_state_evicts_oldest_entries() {
             latex_rendering: crate::config::LatexRenderingMode::Image,
             show_link_urls: false,
             inline_images_visible: true,
+            last_response_age_label: None,
         };
         let prepared = make_prepared_chat_frame(Arc::new(PreparedMessages {
             wrapped_lines: vec![Line::from(format!("{idx}"))],
-            wrapped_plain_lines: Arc::new(vec![format!("{idx}")]),
             wrapped_copy_offsets: Arc::new(vec![0]),
             raw_plain_lines: Arc::new(Vec::new()),
             wrapped_line_map: Arc::new(Vec::new()),
@@ -769,6 +788,7 @@ fn test_full_prep_cache_state_accepts_large_single_entry_within_total_budget() {
         latex_rendering: crate::config::LatexRenderingMode::Image,
         show_link_urls: false,
         inline_images_visible: true,
+        last_response_age_label: None,
     };
     let prepared = make_prepared_chat_frame_with_content_bytes(3 * 1024 * 1024, "full-large-");
 
@@ -781,6 +801,23 @@ fn test_full_prep_cache_state_accepts_large_single_entry_within_total_budget() {
         .get_exact(&key)
         .expect("expected large full prep cache entry to be retained");
     assert!(Arc::ptr_eq(&hit, &prepared));
+
+    // A drag through three widths keeps the two most recently used, not all
+    // of the intermediate transcripts that fit under the hard byte ceiling.
+    let cold = FullPrepCacheKey {
+        width: 110,
+        ..key.clone()
+    };
+    let next = FullPrepCacheKey {
+        width: 119,
+        ..key.clone()
+    };
+    cache.insert(cold.clone(), prepared.clone());
+    assert!(cache.get_exact(&key).is_some());
+    cache.insert(next.clone(), prepared);
+    assert!(cache.get_exact(&cold).is_none());
+    assert!(cache.get_exact(&key).is_some());
+    assert!(cache.get_exact(&next).is_some());
 }
 
 #[test]
@@ -804,6 +841,7 @@ fn test_full_prep_cache_state_retains_oversized_hot_entry() {
         latex_rendering: crate::config::LatexRenderingMode::Image,
         show_link_urls: false,
         inline_images_visible: true,
+        last_response_age_label: None,
     };
     let prepared = make_oversized_prepared_chat_frame("full-oversized-");
 
@@ -841,6 +879,7 @@ fn test_full_prep_cache_state_keeps_two_oversized_width_entries_hot() {
         latex_rendering: crate::config::LatexRenderingMode::Image,
         show_link_urls: false,
         inline_images_visible: true,
+        last_response_age_label: None,
     };
     let key_b = FullPrepCacheKey {
         width: 139,
@@ -919,7 +958,7 @@ fn test_prepare_body_anchors_tool_image_after_tool_message() {
     assert!(region.height > 0, "tool images are shown by default");
 
     // The region must sit between the tool message and the assistant reply.
-    let plain = &prepared.wrapped_plain_lines;
+    let plain = wrapped_row_texts(&prepared);
     let assistant_line = plain
         .iter()
         .position(|line| line.contains("that is a screenshot"))
@@ -1026,7 +1065,7 @@ fn test_prepare_body_collapses_anchored_images_when_inline_images_hidden() {
             .all(|region| region.height == 0),
         "collapsed images must not emit drawable regions"
     );
-    let text = prepared.wrapped_plain_lines.join("\n");
+    let text = wrapped_row_texts(&prepared).join("\n");
     assert!(
         text.contains("shot.png"),
         "label stub should remain visible: {text:?}"
@@ -1069,11 +1108,11 @@ fn test_full_prep_cache_drops_superseded_streaming_frames() {
         latex_rendering: crate::config::LatexRenderingMode::Image,
         show_link_urls: false,
         inline_images_visible: true,
+        last_response_age_label: None,
     };
     let prepared = || {
         make_prepared_chat_frame(Arc::new(PreparedMessages {
             wrapped_lines: vec![Line::from("x")],
-            wrapped_plain_lines: Arc::new(vec!["x".to_string()]),
             wrapped_copy_offsets: Arc::new(vec![0]),
             raw_plain_lines: Arc::new(Vec::new()),
             wrapped_line_map: Arc::new(Vec::new()),
@@ -1093,9 +1132,18 @@ fn test_full_prep_cache_drops_superseded_streaming_frames() {
     cache.insert(key_for(10, 80), prepared());
     cache.insert(key_for(20, 80), prepared());
 
-    assert!(cache.get_exact(&key_for(0, 80)).is_some(), "settled frame kept");
-    assert!(cache.get_exact(&key_for(10, 80)).is_none(), "stale stream frame dropped");
-    assert!(cache.get_exact(&key_for(20, 80)).is_some(), "newest stream frame kept");
+    assert!(
+        cache.get_exact(&key_for(0, 80)).is_some(),
+        "settled frame kept"
+    );
+    assert!(
+        cache.get_exact(&key_for(10, 80)).is_none(),
+        "stale stream frame dropped"
+    );
+    assert!(
+        cache.get_exact(&key_for(20, 80)).is_some(),
+        "newest stream frame kept"
+    );
 }
 
 #[test]
@@ -1116,11 +1164,11 @@ fn test_body_cache_drops_superseded_message_versions() {
         swarm_members_signature: 0,
         latex_rendering: crate::config::LatexRenderingMode::Image,
         show_link_urls: false,
+        last_response_age_label: None,
     };
     let prepared = || {
         Arc::new(PreparedMessages {
             wrapped_lines: vec![Line::from("x")],
-            wrapped_plain_lines: Arc::new(vec!["x".to_string()]),
             wrapped_copy_offsets: Arc::new(vec![0]),
             raw_plain_lines: Arc::new(Vec::new()),
             wrapped_line_map: Arc::new(Vec::new()),

@@ -6,11 +6,15 @@
 //! the account API key. Uploads are incremental: per-session high-water marks
 //! (message count + snapshot/journal revisions) live in `~/.jcode/mobile_sync.json`.
 //! Successful session persistence wakes a debounced incremental pass. A 20s
-//! reconciliation also catches saves made by other processes and retries.
+//! reconciliation by one daemon per home catches external saves and retries.
 //!
 //! Only user-visible text is uploaded: user/assistant text, tool calls as a
-//! one-line summary, and tool results truncated. Hidden reasoning, images and
-//! provider-native blobs are never sent.
+//! one-line summary, and tool results truncated. Assistant markdown images in
+//! the generated-image store and visible image attachments become bounded
+//! thumbnails. Small validated MP4, MOV and WebM attachments can share that
+//! budget intact. Hidden reasoning, arbitrary local files and provider-native
+//! blobs are never sent. A local turn that stopped can also show a fixed
+//! system notice. The original replay error never goes on the wire.
 
 use crate::session::Session;
 use crate::storage;
@@ -59,9 +63,28 @@ impl Drop for SyncTiming {
 }
 
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(20);
+/// Exact, display-only acknowledgement of an explicit session opt-in. No
+/// other replayed system text is eligible for mobile publication.
+pub const AUTO_ACCOUNT_ENABLED: &str = "Automatic account switching enabled.\nSend your next message to continue. No previous message was resent.";
 const MAX_MESSAGES_PER_UPLOAD: usize = 200;
+// A new phone fork waits for every chunk before its first presence hint.
+// Use the API's full row allowance there, keeping the same byte budget.
+const MAX_INITIAL_PHONE_MESSAGES_PER_UPLOAD: usize = 500;
+const MAX_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
+// The 3 MiB message budget leaves room for four JSON-escaped metadata
+// fields (up to six bytes per input byte), todos, delimiters and counters.
+const MAX_METADATA_FIELD_BYTES: usize = 16 * 1024;
 const MAX_TOOL_RESULT_CHARS: usize = 4_000;
 const MAX_TEXT_CHARS: usize = 100_000;
+const MAX_STRUCTURED_TOOLS: usize = 32;
+const MAX_TOOL_INPUT_BYTES: usize = 8 * 1024;
+const MAX_TOOL_ID_BYTES: usize = 256;
+const MAX_STRUCTURED_BYTES: usize = 240 * 1024;
+// Bump when existing cloud rows need replaying, even if snapshot bytes and
+// visible-message fingerprints are unchanged. Missing versions deserialize as 0.
+// Inline videos use the existing images field. Let the fingerprint reconcile
+// them on the next save instead of forcing a backfill of dormant sessions.
+const WIRE_VERSION: u32 = 2;
 /// Only sessions touched within this window are synced on enable.
 const BACKFILL_WINDOW: Duration = Duration::from_secs(14 * 24 * 3600);
 const SYNC_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -69,8 +92,69 @@ const SYNC_DEBOUNCE: Duration = Duration::from_millis(150);
 // Evicted hints are recovered by the periodic snapshot/journal reconciliation.
 const MAX_DIRTY_SESSIONS: usize = 1024;
 static PERSISTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static PRIORITY_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+// One buffered hint covers all new rows, including uploads during a claim.
+pub(crate) static LOCAL_PHONE_SESSION_UPLOADED: tokio::sync::Notify =
+    tokio::sync::Notify::const_new();
 static DIRTY_SESSIONS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static SYNC_PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SYNC_MEMORY: Mutex<Option<SyncMemory>> = Mutex::new(None);
+
+// Process-local only: restarting, changing account/endpoint/home, or toggling
+// sync starts fresh. Failed uploads never advance durable successful progress.
+#[derive(Default)]
+struct SyncMemory {
+    scope: (PathBuf, u64, String, u64),
+    failures: BTreeMap<String, FailedSession>,
+    journals: journal::Cache,
+    todos: todo_payload::Watch,
+    notices: turn_notice::Watch,
+}
+
+struct FailedSession {
+    revision: [u64; 4],
+    attempts: u32,
+    retry_at: Instant,
+    accepted: Option<scheduler::Accepted>,
+}
+
+impl SyncMemory {
+    fn deferred(&mut self, id: &str, revision: [u64; 4], fresh: bool, now: Instant) -> bool {
+        if fresh
+            || self
+                .failures
+                .get(id)
+                .is_some_and(|failure| failure.revision != revision)
+        {
+            self.failures.remove(id);
+        }
+        self.failures
+            .get(id)
+            .is_some_and(|failure| now < failure.retry_at)
+    }
+
+    fn failed(&mut self, id: &str, revision: [u64; 4], now: Instant) -> &mut FailedSession {
+        let attempts = self
+            .failures
+            .get(id)
+            .map_or(1, |f| f.attempts.saturating_add(1));
+        if self.failures.len() >= MAX_DIRTY_SESSIONS && !self.failures.contains_key(id) {
+            self.failures.pop_first();
+        }
+        let seconds = 20u64
+            .saturating_mul(1u64 << attempts.saturating_sub(1).min(4))
+            .min(300);
+        self.failures
+            .entry(id.to_owned())
+            .insert_entry(FailedSession {
+                revision,
+                attempts,
+                retry_at: now + Duration::from_secs(seconds),
+                accepted: None,
+            })
+            .into_mut()
+    }
+}
 
 /// Called only after a durable session write, never after sync-state writes.
 /// Notify retains a permit while an upload is running. The set also retains
@@ -78,6 +162,7 @@ static SYNC_PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) fn notify_session_persisted(id: &str) {
     mark_dirty(id);
     PERSISTED.notify_one();
+    PRIORITY_WAKE.notify_one();
 }
 
 fn mark_dirty(id: &str) {
@@ -91,19 +176,8 @@ fn mark_dirty(id: &str) {
     dirty.insert(id.to_owned());
 }
 
-fn state_lock() -> Result<std::fs::File> {
-    let dir = storage::jcode_dir()?;
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("mobile_sync.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?;
-    file.lock()?;
-    Ok(file)
-}
+mod locks;
+use locks::state_lock;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MobileSyncState {
@@ -112,6 +186,14 @@ pub struct MobileSyncState {
     /// Fences uploads started before a disable/re-enable cycle.
     #[serde(default)]
     pub generation: u64,
+    /// The user turned off messages from the phone to sessions running here
+    /// (`jcode mobile messages off`). Transcript sync is unaffected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub phone_messages_off: bool,
+    /// The user explicitly ran `jcode mobile disable`. The daemon never
+    /// re-enables sync automatically after this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opted_out: bool,
     /// session id -> progress
     #[serde(default)]
     pub sessions: BTreeMap<String, SessionProgress>,
@@ -119,6 +201,10 @@ pub struct MobileSyncState {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SessionProgress {
+    /// Wire schema successfully uploaded for this snapshot. Independent of file
+    /// revisions so representation upgrades cannot take the unchanged fast path.
+    #[serde(default)]
+    pub wire_version: u32,
     /// Number of transcript entries already uploaded.
     pub uploaded: usize,
     /// Snapshot+journal mtime (unix ms) at the last successful pass.
@@ -131,6 +217,10 @@ pub struct SessionProgress {
     /// high-water mark must be replayed, not mistaken for metadata-only saves.
     #[serde(default)]
     pub fingerprint: Option<u64>,
+    /// Provisional turn notice (sequence, digest of sanitized wire fields).
+    /// Not part of `uploaded` or `fingerprint`, even across a hidden append.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_notice: Option<(usize, u64)>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Hash)]
@@ -139,7 +229,35 @@ pub struct WireMessage {
     pub role: &'static str,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_text: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<WireToolCall>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_results: Vec<WireToolResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<WireImage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Hash)]
+pub struct WireToolCall {
+    pub id: String,
+    pub name: String,
+    pub input: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Hash)]
+pub struct WireToolResult {
+    pub tool_use_id: String,
+    pub content: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Hash)]
+pub struct WireImage {
+    pub media_type: String,
+    pub data: String,
 }
 
 /// Session metadata returned by the account's mobile transcript API.
@@ -216,7 +334,49 @@ struct UploadBody<'a> {
     model: Option<&'a str>,
     created_at: String,
     updated_at: String,
+    /// On-disk transcript size, so the phone can estimate tokens like cloud rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcript_bytes: Option<u64>,
+    /// Cumulative built-in edit counters from `sessions/edit-stats/<id>.json`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edit_stats: Option<serde_json::Value>,
+    /// Top-level todos, plan intent and (for compact snapshots) exact progress.
+    #[serde(flatten)]
+    todos: Option<&'a todo_payload::Snapshot>,
     messages: &'a [WireMessage],
+}
+
+mod todo_payload;
+
+fn bounded_metadata(text: &str) -> &str {
+    &text[..text.floor_char_boundary(MAX_METADATA_FIELD_BYTES.min(text.len()))]
+}
+
+fn upload_bytes(body: &UploadBody<'_>) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(body)?;
+    // Last line of defense if the schema or serializer changes. Never POST
+    // an oversized request or treat an unsent message as acknowledged.
+    anyhow::ensure!(bytes.len() <= MAX_UPLOAD_BYTES, "mobile upload too large");
+    Ok(bytes)
+}
+
+/// Read the edit counter sidecar written by the harness. Bounded and lenient.
+fn local_edit_stats(session_path: &Path, id: &str) -> Option<serde_json::Value> {
+    let path = session_path
+        .parent()?
+        .join("edit-stats")
+        .join(format!("{id}.json"));
+    if std::fs::metadata(&path).ok()?.len() > 4096 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let added = value.get("added")?.as_u64()?;
+    let removed = value.get("removed")?.as_u64()?;
+    let approximate = value
+        .get("approximate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Some(serde_json::json!({ "added": added, "removed": removed, "approximate": approximate }))
 }
 
 fn state_path() -> Result<PathBuf> {
@@ -285,6 +445,7 @@ pub fn save_state(state: &MobileSyncState) -> Result<()> {
         next.generation = next.generation.wrapping_add(1);
     }
     next.enabled = state.enabled;
+    next.opted_out = state.opted_out && !state.enabled;
     if state.enabled {
         if next.generation == state.generation {
             merge_progress(&mut next, &state.sessions);
@@ -295,22 +456,24 @@ pub fn save_state(state: &MobileSyncState) -> Result<()> {
     storage::write_json_secret(&state_path()?, &next)
 }
 
+/// Allow or refuse messages from the phone to sessions running here.
+/// `save_state` never changes this, so a sync pass working from an older read
+/// cannot undo the user's choice.
+pub fn set_phone_messages_off(off: bool) -> Result<MobileSyncState> {
+    let _lock = state_lock()?;
+    let mut next = load_state();
+    next.phone_messages_off = off;
+    storage::write_json_secret(&state_path()?, &next)?;
+    Ok(next)
+}
+
 fn merge_progress(
     state: &mut MobileSyncState,
     updates: &BTreeMap<String, SessionProgress>,
 ) -> bool {
     let mut changed = false;
     for (id, progress) in updates {
-        let version = |p: &SessionProgress| {
-            p.revision
-                .map(|r| r[0].max(r[2]))
-                .unwrap_or(p.mtime_ms.saturating_mul(1_000_000))
-        };
-        if state.sessions.get(id).is_none_or(|old| {
-            old != progress
-                && (version(old) < version(progress)
-                    || (version(old) == version(progress) && old.uploaded <= progress.uploaded))
-        }) {
+        if progress::replaces(state.sessions.get(id), progress) {
             state.sessions.insert(id.clone(), progress.clone());
             changed = true;
         }
@@ -323,10 +486,9 @@ fn commit_progress(generation: u64, updates: &BTreeMap<String, SessionProgress>)
         return Ok(());
     }
     let _lock = state_lock()?;
-    let mut current = load_state();
-    if current.enabled && current.generation == generation && merge_progress(&mut current, updates)
-    {
-        storage::write_json_secret(&state_path()?, &current)?;
+    let current = load_state_snapshot();
+    if let Some(commit) = progress::ProgressCommit::new(&current, generation, updates) {
+        storage::write_json_secret(&state_path()?, &commit)?;
     }
     Ok(())
 }
@@ -335,38 +497,21 @@ pub fn is_enabled() -> bool {
     load_state_snapshot().enabled
 }
 
+/// Pollers need two flags from the same current read, not an owned copy of
+/// every session's upload progress in every per-run server.
+pub(crate) fn phone_messages_generation() -> Option<u64> {
+    let state = load_state_snapshot();
+    (state.enabled && !state.phone_messages_off).then_some(state.generation)
+}
+
 fn sync_still_enabled(generation: u64) -> bool {
     let state = load_state_snapshot();
     state.enabled && state.generation == generation
 }
 
-/// `cloud` when running on a Jcode Cloud machine, `local` otherwise.
-pub fn session_source() -> &'static str {
-    if std::env::var_os("JCODE_CLOUD_ENV_SESSION").is_some()
-        || std::env::var_os("JCODE_CLOUD_MACHINE").is_some()
-        || std::env::var("JCODE_SERVER_NAME").as_deref() == Ok("jcode-cloud")
-        || Path::new("/opt/jcode-cloud/ready").exists()
-    {
-        "cloud"
-    } else {
-        "local"
-    }
-}
-
-fn host_name() -> Option<String> {
-    std::env::var_os("HOSTNAME")
-        .map(|value| value.to_string_lossy().into_owned())
-        .or_else(|| match std::fs::read_to_string("/etc/hostname") {
-            Ok(value) => Some(value),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                crate::logging::debug(&format!("Mobile hostname unavailable: {error}"));
-                None
-            }
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
+mod host;
+pub use host::session_source;
+pub(crate) use host::{host_name, machine_name};
 
 fn truncate(text: &str, max: usize) -> String {
     let mut out = BoundedText::new(max);
@@ -440,76 +585,185 @@ fn append_tool_summary(out: &mut BoundedText, name: &str, input: &serde_json::Va
     }
 }
 
-/// Convert stored messages into the mobile wire format. One stored message
-/// becomes at most one wire message; `seq` is the stored index so uploads are
-/// stable and idempotent.
-pub fn wire_messages(session: &Session, start: usize) -> Vec<WireMessage> {
-    session
-        .messages
-        .iter()
-        .enumerate()
-        .skip(start)
-        .filter_map(|(seq, message)| {
-            let mut text = BoundedText::new(MAX_TEXT_CHARS);
-            let mut has_parts = false;
-            let mut is_tool_result = false;
-            for block in &message.content {
-                // Even after the text limit, later tool results change the role.
-                if matches!(block, ContentBlock::ToolResult { .. }) {
-                    is_tool_result = true;
-                }
-                if text.truncated {
-                    continue;
-                }
-                let part = match block {
-                    ContentBlock::Text { text, .. }
-                        if !text.trim_start().is_empty()
-                            && !text.trim_start().starts_with("<system-reminder>") =>
-                    {
-                        std::borrow::Cow::Borrowed(text.as_str())
-                    }
-                    ContentBlock::ToolUse { name, input, .. } => {
-                        if has_parts {
-                            text.push("\n\n");
-                        }
-                        append_tool_summary(&mut text, name, input);
-                        has_parts = true;
-                        continue;
-                    }
-                    ContentBlock::ToolResult { content, .. } => {
-                        std::borrow::Cow::Owned(truncate(content, MAX_TOOL_RESULT_CHARS))
-                    }
-                    _ => continue,
-                };
-                if has_parts {
-                    text.push("\n\n");
-                }
-                text.push(&part);
-                has_parts = true;
-            }
-            if !has_parts {
-                return None;
-            }
-            let role = if is_tool_result {
-                "tool"
-            } else if message.display_role.is_some() {
-                "system"
+/// Bound serialization work as well as the retained input. Large inputs become
+/// a valid JSON string preview, never an invalid/truncated JSON object.
+fn bounded_tool_input(input: &serde_json::Value) -> serde_json::Value {
+    struct Preview(Vec<u8>);
+    impl std::io::Write for Preview {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let available = MAX_TOOL_INPUT_BYTES.saturating_sub(self.0.len());
+            self.0
+                .extend_from_slice(&bytes[..bytes.len().min(available)]);
+            if bytes.len() > available {
+                Err(std::io::Error::other("tool input preview full"))
             } else {
-                match message.role {
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                }
-            };
-            Some(WireMessage {
-                seq,
-                role,
-                text: text.text,
-                created_at: message.timestamp.map(|t| t.to_rfc3339()),
-            })
-        })
-        .collect()
+                Ok(bytes.len())
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut preview = Preview(Vec::new());
+    if serde_json::to_writer(&mut preview, input).is_ok() {
+        match serde_json::from_slice(&preview.0) {
+            Ok(messages) => messages,
+            Err(error) => {
+                crate::logging::debug(&format!("Cannot decode mobile preview cache: {error}"));
+                serde_json::Value::Null
+            }
+        }
+    } else {
+        serde_json::Value::String(format!(
+            "{}\n… (truncated)",
+            String::from_utf8_lossy(&preview.0)
+        ))
+    }
 }
 
+// Use the same serializer as the wire representation without allocating and
+// copying a JSON buffer that would immediately be discarded.
+fn serialized_byte_len(value: &impl Serialize) -> serde_json::Result<usize> {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            // This sink always consumes a complete slice and cannot return
+            // Interrupted or WriteZero. Avoid the generic partial-write loop.
+            self.0 += bytes.len();
+            Ok(())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+#[cfg(test)]
+#[path = "mobile_sync_byte_count_tests.rs"]
+mod byte_count_tests;
+
+#[cfg(test)]
+#[path = "mobile_sync_direct_count_tests.rs"]
+mod direct_count_tests;
+
+fn structured_tools(
+    blocks: &[ContentBlock],
+) -> Option<(String, Vec<WireToolCall>, Vec<WireToolResult>)> {
+    if !blocks.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+        )
+    }) {
+        return None;
+    }
+    let mut prose = BoundedText::new(MAX_TEXT_CHARS);
+    let mut has_prose = false;
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    let mut preview_budget = MAX_STRUCTURED_BYTES;
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text, .. }
+                if !text.trim_start().is_empty()
+                    && !text.trim_start().starts_with("<system-reminder>") =>
+            {
+                if has_prose {
+                    prose.push("\n\n");
+                }
+                prose.push(text);
+                has_prose = true;
+            }
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => {
+                // Fall back to the existing summaries as a whole if identities
+                // cannot be represented safely. Never truncate IDs into aliases.
+                if calls.len() == MAX_STRUCTURED_TOOLS
+                    || id.is_empty()
+                    || id.len() > MAX_TOOL_ID_BYTES
+                    || name.is_empty()
+                {
+                    return None;
+                }
+                calls.push(WireToolCall {
+                    id: id.clone(),
+                    name: name.chars().take(128).collect(),
+                    // Generic tools keep their small textual previews. A document
+                    // must reach the phone intact or stay inert. Only copy the two
+                    // public fields and cap the aggregate before allocating.
+                    input: if name == "inline_html" {
+                        let title = input.get("title")?.as_str()?;
+                        let html = input.get("html")?.as_str()?;
+                        if title.trim().is_empty() || html.trim().is_empty() {
+                            return None;
+                        }
+                        preview_budget = preview_budget
+                            .checked_sub(title.len())?
+                            .checked_sub(html.len())?;
+                        serde_json::json!({"title":title, "html":html})
+                    } else {
+                        bounded_tool_input(input)
+                    },
+                });
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => {
+                if results.len() == MAX_STRUCTURED_TOOLS
+                    || tool_use_id.is_empty()
+                    || tool_use_id.len() > MAX_TOOL_ID_BYTES
+                {
+                    return None;
+                }
+                results.push(WireToolResult {
+                    tool_use_id: tool_use_id.clone(),
+                    content: truncate(content, MAX_TOOL_RESULT_CHARS),
+                    is_error: is_error.unwrap_or(false),
+                });
+            }
+            // Reasoning, signatures, images and hidden reminders are not wire prose.
+            _ => {}
+        }
+    }
+    if calls.is_empty() && results.is_empty() {
+        return None;
+    }
+    // Backend limits are UTF-16 code units for prose and 256 KiB serialized
+    // metadata. Reserve room for the JSON property names/envelope.
+    if prose.text.encode_utf16().count() > 200_000 {
+        return None;
+    }
+    let structured_bytes = match serialized_byte_len(&(&calls, &results)) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            crate::logging::debug(&format!("Cannot serialize mobile tool metadata: {error}"));
+            return None;
+        }
+    };
+    if structured_bytes > MAX_STRUCTURED_BYTES {
+        return None;
+    }
+    Some((prose.text, calls, results))
+}
+#[path = "mobile_sync/wire_payload.rs"]
+mod wire_payload;
+pub use wire_payload::wire_messages;
+#[cfg(test)]
+use wire_payload::{attached_images, generated_images};
+use wire_payload::{image_thumbnail, message_chunks};
+#[cfg(test)]
 fn wire_fingerprint(messages: &[WireMessage], end: usize) -> u64 {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     for message in messages.iter().take_while(|message| message.seq < end) {
@@ -518,15 +772,16 @@ fn wire_fingerprint(messages: &[WireMessage], end: usize) -> u64 {
     hash.finish()
 }
 
+#[path = "mobile_sync_incremental_cache.rs"]
+mod incremental_cache;
+mod journal;
+mod turn_notice;
+pub use turn_notice::{is_account_quota_rejection, pinned_hosted_subscription};
+
+#[cfg(test)]
 fn incremental_messages(session: &Session, progress: &SessionProgress) -> (Vec<WireMessage>, u64) {
-    let mut messages = wire_messages(session, 0);
-    let fingerprint = wire_fingerprint(&messages, session.messages.len());
-    let unchanged_prefix = progress.uploaded <= session.messages.len()
-        && progress.fingerprint == Some(wire_fingerprint(&messages, progress.uploaded));
-    if unchanged_prefix {
-        messages.retain(|message| message.seq >= progress.uploaded);
-    }
-    (messages, fingerprint)
+    let rendered = incremental_cache::render(session, progress);
+    (rendered.messages, rendered.wire.finish())
 }
 
 fn mtime_ms(path: &Path) -> u64 {
@@ -569,7 +824,15 @@ fn session_revision(snapshot: &Path) -> [u64; 4] {
     let (journal_time, journal_len) = stamp(&crate::session::session_journal_path_from_snapshot(
         snapshot,
     ));
-    [snapshot_time, snapshot_len, journal_time, journal_len]
+    // Version the visible wire representation without changing mtime ordering.
+    // Epoch 1 (bit 63) added generated images. Epoch 2 (bits 63+62) also
+    // reconciles unchanged stored sessions with structured tool metadata.
+    [
+        snapshot_time,
+        snapshot_len ^ (3_u64 << 62),
+        journal_time,
+        journal_len,
+    ]
 }
 
 /// Candidate sessions: real (non-debug) snapshots modified since the window.
@@ -607,6 +870,24 @@ pub struct SyncReport {
     pub errors: usize,
 }
 
+// Fixed labels distinguish actionable failures without logging response bodies,
+// account identity, endpoint URLs, or credentials.
+fn upload_http_outcome(status: reqwest::StatusCode) -> &'static str {
+    match status.as_u16() {
+        401 => "unauthorized",
+        403 => "forbidden",
+        404 => "route_missing",
+        413 => "payload_too_large",
+        429 => "rate_limited",
+        500..=599 => "server_error",
+        _ => "http_error",
+    }
+}
+
+#[cfg(test)]
+#[path = "mobile_sync_diagnostics_tests.rs"]
+mod diagnostics_tests;
+
 async fn upload(
     client: &reqwest::Client,
     api_base: &str,
@@ -615,23 +896,34 @@ async fn upload(
     body: &UploadBody<'_>,
 ) -> Result<()> {
     let mut timing = SyncTiming::new("http_upload");
-    timing.outcome = "error";
+    timing.outcome = "transport_error";
     let url = format!(
         "{}/mobile/sessions/{}",
         api_base.trim_end_matches('/'),
         session_id
     );
+    let bytes = upload_bytes(body)?;
     let response = client
         .post(url)
         .bearer_auth(api_key)
-        .json(body)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(bytes)
         .timeout(Duration::from_secs(30))
         .send()
         .await
+        .inspect_err(|error| {
+            timing.outcome = if error.is_timeout() {
+                "timeout"
+            } else if error.is_connect() {
+                "connect_error"
+            } else {
+                "transport_error"
+            };
+        })
         .context("mobile sync upload failed")?;
     let status = response.status();
     if !status.is_success() {
-        timing.outcome = "http_error";
+        timing.outcome = upload_http_outcome(status);
         // Response bodies can echo private content or credentials.
         anyhow::bail!("mobile sync upload returned {status}");
     }
@@ -677,7 +969,7 @@ async fn drain_upload_response(mut response: reqwest::Response) -> &'static str 
     timing.outcome
 }
 
-fn valid_session_id(id: &str) -> bool {
+pub(crate) fn valid_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -690,6 +982,9 @@ pub async fn sync_once(client: &reqwest::Client) -> Result<SyncReport> {
     sync_pass(client, true).await
 }
 
+pub(crate) mod commits;
+mod scheduler;
+
 async fn sync_pass(client: &reqwest::Client, reconcile: bool) -> Result<SyncReport> {
     let mut queue = SyncTiming::new("queue_wait");
     let _pass = SYNC_PASS.lock().await;
@@ -701,168 +996,75 @@ async fn sync_pass(client: &reqwest::Client, reconcile: bool) -> Result<SyncRepo
         "pass_incremental"
     });
     timing.outcome = "error";
-    let state = load_state();
+    // Keep the parsed inventory shared across unchanged passes and fences.
+    let state = load_state_snapshot();
     if !state.enabled {
         timing.outcome = "skipped_disabled";
         return Ok(SyncReport::default());
     }
-    let api_key = crate::subscription_catalog::configured_api_key()
-        .context("mobile sync needs a Jcode account: run `jcode account login`")?;
+    let api_key = crate::subscription_catalog::configured_api_key().with_context(|| {
+        timing.outcome = "missing_account";
+        "mobile sync needs a Jcode account: run `jcode account login`"
+    })?;
     let api_base = subscription_api::configured_api_base();
+    let mut credential_hash = std::collections::hash_map::DefaultHasher::new();
+    api_key.hash(&mut credential_hash);
+    let scope = (
+        storage::jcode_dir()?,
+        state.generation,
+        api_base.clone(),
+        credential_hash.finish(),
+    );
+    let mut memory = SYNC_MEMORY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .filter(|cache| cache.scope == scope)
+        .unwrap_or_else(|| SyncMemory {
+            scope,
+            ..Default::default()
+        });
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let since = now_ms.saturating_sub(BACKFILL_WINDOW.as_millis() as u64);
-    let host = host_name();
-    let source = session_source();
-    let mut report = SyncReport::default();
     let mut candidates = if reconcile {
         candidate_sessions(since)?
     } else {
         Vec::new()
     };
     let dirty = std::mem::take(&mut *DIRTY_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()));
-    for id in &dirty {
-        if valid_session_id(id) && !candidates.iter().any(|(candidate, _, _)| candidate == id) {
-            let path = storage::jcode_dir()?
-                .join("sessions")
-                .join(format!("{id}.json"));
-            candidates.push((id.clone(), path.clone(), session_mtime_ms(&path)));
+    let mut pending = dirty.clone();
+    if reconcile {
+        pending.extend(memory.failures.keys().cloned());
+    }
+    for (id, _, _) in &candidates {
+        pending.remove(id);
+    }
+    for id in pending {
+        if valid_session_id(&id) {
+            let path = crate::session::session_path(&id)?;
+            let mtime = session_mtime_ms(&path);
+            candidates.push((id, path, mtime));
         }
     }
-    candidates.sort_by_key(|(id, _, _)| !dirty.contains(id));
+    candidates.sort_by_key(|(id, _, mtime)| (!dirty.contains(id), std::cmp::Reverse(*mtime)));
 
-    let candidate_count = candidates.len();
-    let mut unchanged_count = 0;
-    let mut updates = BTreeMap::new();
-    let mut candidates = candidates.into_iter();
-    while let Some((id, path, mtime)) = candidates.next() {
-        if !valid_session_id(&id) {
-            continue;
-        }
-        // No previous upload means a new session, not an error.
-        let progress = state
-            .sessions
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(SessionProgress::default);
-        let revision = session_revision(&path);
-        if progress.revision == Some(revision) && !dirty.contains(&id) {
-            unchanged_count += 1;
-            continue;
-        }
-        // Unchanged candidates cannot upload or mutate progress. Do not reload
-        // the entire state for each one. Keep uncached generation fences for
-        // changed sessions and, crucially, immediately before every request.
-        let mut upload_timing = SyncTiming::new("upload");
-        if !sync_still_enabled(state.generation) {
-            upload_timing.outcome = "skipped_disabled";
-            break;
-        }
-        let session = match Session::load_from_path(&path) {
-            Ok(s) => s,
-            Err(_) => {
-                upload_timing.outcome = "load_error";
-                mark_dirty(&id);
-                continue;
-            }
-        };
-        if session.is_debug || session.messages.is_empty() {
-            upload_timing.outcome = "skipped_empty_or_debug";
-            updates.insert(
-                id,
-                SessionProgress {
-                    uploaded: progress.uploaded,
-                    mtime_ms: mtime,
-                    revision: Some(revision),
-                    fingerprint: progress.fingerprint,
-                },
-            );
-            continue;
-        }
-        let (messages, fingerprint) = incremental_messages(&session, &progress);
-        let title = session.custom_title.as_deref().or(session.title.as_deref());
-        let mut ok = true;
-        // Always send at least one request so metadata (title, updated_at) refreshes.
-        let chunks: Vec<&[WireMessage]> = if messages.is_empty() {
-            vec![&[]]
-        } else {
-            messages.chunks(MAX_MESSAGES_PER_UPLOAD).collect()
-        };
-        for chunk in chunks {
-            if !sync_still_enabled(state.generation) {
-                upload_timing.outcome = "skipped_disabled";
-                ok = false;
-                break;
-            }
-            let body = UploadBody {
-                title,
-                source,
-                host: host.clone(),
-                cwd: session.working_dir.as_deref(),
-                model: session.model.as_deref(),
-                created_at: session.created_at.to_rfc3339(),
-                updated_at: session.updated_at.to_rfc3339(),
-                messages: chunk,
-            };
-            if upload(client, &api_base, &api_key, &id, &body)
-                .await
-                .is_err()
-            {
-                upload_timing.outcome = "error";
-                report.errors += 1;
-                ok = false;
-                break;
-            }
-            report.messages_uploaded += chunk.len();
-        }
-        if ok {
-            upload_timing.outcome = "success";
-            report.sessions_uploaded += 1;
-            updates.insert(
-                id,
-                SessionProgress {
-                    uploaded: session.messages.len(),
-                    mtime_ms: mtime,
-                    revision: Some(revision),
-                    fingerprint: Some(fingerprint),
-                },
-            );
-        } else {
-            mark_dirty(&id);
-        }
-        if reconcile
-            && !DIRTY_SESSIONS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-        {
-            // Finish this session, commit its progress, then let the event pass
-            // handle fresh saves. Unvisited backlog remains discoverable on the
-            // next periodic reconciliation. Preserve any consumed dirty hints.
-            for (id, _, _) in candidates {
-                if dirty.contains(&id) {
-                    mark_dirty(&id);
-                }
-            }
-            break;
-        }
-    }
-    // Merge under a cross-process lock, never write a stale enabled flag or
-    // overwrite another process's unrelated session progress.
-    let mut commit = SyncTiming::new("progress_commit");
-    commit.outcome = "error";
-    commit_progress(state.generation, &updates)?;
-    commit.outcome = if updates.is_empty() {
-        "skipped_unchanged"
-    } else {
-        "success"
+    let target = scheduler::Target {
+        client,
+        api_base: &api_base,
+        api_key: &api_key,
+        generation: state.generation,
+        source: session_source(),
+        host: host_name()
+            .as_deref()
+            .map(bounded_metadata)
+            .map(str::to_owned),
     };
-    crate::logging::info(&format!(
-        "mobile_sync candidates={candidate_count} unchanged={unchanged_count} progress_updates={}",
-        updates.len()
-    ));
+    let result = scheduler::run(target, state, &mut memory, candidates, dirty).await;
+    *SYNC_MEMORY.lock().unwrap_or_else(|e| e.into_inner()) = Some(memory);
+    let report = result?;
     timing.outcome = if report.errors == 0 {
         "success"
     } else {
@@ -895,34 +1097,61 @@ pub async fn wipe_remote(client: &reqwest::Client) -> Result<()> {
     Ok(())
 }
 
-/// Background loop used by the jcode server daemon.
-pub fn spawn_background_sync() {
-    tokio::spawn(background_sync());
+/// Match `RecentSessionMetadata::display_title` precedence:
+/// custom_title -> saved save_label -> todo plan title -> generated/prompt title.
+pub fn synced_session_title<'a>(
+    session: &'a Session,
+    todo_title: Option<&'a str>,
+) -> Option<&'a str> {
+    let non_empty = |value: &'a str| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    };
+    session
+        .custom_title
+        .as_deref()
+        .and_then(non_empty)
+        .or_else(|| {
+            session
+                .saved
+                .then(|| session.save_label.as_deref().and_then(non_empty))
+                .flatten()
+        })
+        .or_else(|| todo_title.and_then(non_empty))
+        .or_else(|| session.title.as_deref().and_then(non_empty))
 }
 
-async fn background_sync() {
-    let client = reqwest::Client::new();
-    let mut ticks = tokio::time::interval(SYNC_INTERVAL);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        let reconcile = tokio::select! {
-            _ = ticks.tick() => true,
-            _ = PERSISTED.notified() => {
-                // A bounded coalescing window, not a trailing debounce:
-                // continuous token saves cannot postpone sync forever.
-                let mut debounce = SyncTiming::new("debounce_wait");
-                tokio::time::sleep(SYNC_DEBOUNCE).await;
-                debounce.outcome = "success";
-                false
-            }
-        };
-        // sync_pass records failures and disabled skips without error text.
-        if sync_pass(&client, reconcile).await.is_err() {
-            crate::logging::debug("mobile sync pass failed (see stage timing)");
-        }
+pub fn spawn_background_sync() {
+    tokio::spawn(background_sync());
+    #[cfg(target_os = "linux")]
+    if jcode_env::var_os("NIRI_SOCKET").is_some() && session_source() == "local" {
+        tokio::spawn(niri::run());
     }
 }
 
+#[cfg(target_os = "linux")]
+pub mod niri;
+
+mod auto_enable;
+pub(crate) use auto_enable::daemon_http_client;
+pub use auto_enable::{auto_enable_if_entitled, user_opted_out};
+
+#[cfg(test)]
+#[path = "mobile_http_tests.rs"]
+mod mobile_http_tests;
+
+mod background;
+use background::background_sync;
+
+#[path = "mobile_sync_progress.rs"]
+mod progress;
+
+#[path = "mobile_sync_thumbnail_cache.rs"]
+mod thumbnail_cache;
+
+#[cfg(test)]
+#[path = "mobile_sync_backoff_tests.rs"]
+mod backoff_tests;
 #[cfg(test)]
 #[path = "mobile_sync_http_tests.rs"]
 mod http_tests;
