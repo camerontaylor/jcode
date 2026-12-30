@@ -18,23 +18,49 @@ pub fn thread_render_count() -> u64 {
 }
 
 pub fn render_markdown_with_width(text: &str, max_width: Option<usize>) -> Vec<Line<'static>> {
-    render_markdown_with_link_urls(text, max_width, config_snapshot().show_link_urls)
+    render_markdown_with_options(text, max_width, config_snapshot().show_link_urls, None)
 }
 
+/// Render markdown with a foreground override for prose only.
+///
+/// The override is local to this render. Code, links, images, and diagram
+/// placeholders retain their semantic styles, while prose keeps its modifiers.
+pub fn render_markdown_with_width_and_prose_color(
+    text: &str,
+    max_width: Option<usize>,
+    prose_color: Color,
+) -> Vec<Line<'static>> {
+    render_markdown_with_options(
+        text,
+        max_width,
+        config_snapshot().show_link_urls,
+        Some(prose_color),
+    )
+}
+
+#[cfg(test)]
 fn render_markdown_with_link_urls(
     text: &str,
     max_width: Option<usize>,
     show_link_urls: bool,
 ) -> Vec<Line<'static>> {
+    render_markdown_with_options(text, max_width, show_link_urls, None)
+}
+
+fn render_markdown_with_options(
+    text: &str,
+    max_width: Option<usize>,
+    show_link_urls: bool,
+    prose_color: Option<Color>,
+) -> Vec<Line<'static>> {
     let render_start = Instant::now();
     let text = jcode_render_core::normalize_latex_math(text);
     let text = escape_currency_dollars(&text);
     let text = preserve_line_oriented_softbreaks(&text);
-    let text = text.as_str();
+    let text: &str = text.as_ref();
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut current_spans: Vec<Span<'static>> = Vec::new();
     let streaming_mode = streaming_render_context_enabled();
-    let deferred_mermaid_mode = deferred_mermaid_render_context_enabled();
     let spacing_mode = effective_markdown_spacing_mode();
     let configured_latex_mode = config_snapshot().latex_rendering;
     // Image rendering is deferred to a background worker (see #735), so it is
@@ -128,7 +154,13 @@ fn render_markdown_with_link_urls(
                     let heading_spans: Vec<Span<'static>> = current_spans
                         .drain(..)
                         .map(|s| {
-                            let mut style = Style::default().fg(color).bold();
+                            let mut style = if prose_color.is_some() {
+                                // Text events already carry the prose override. Keep
+                                // semantic code/link/image styles inside headings.
+                                s.style.bold()
+                            } else {
+                                Style::default().fg(color).bold()
+                            };
                             if underline {
                                 style = style.underlined();
                             }
@@ -257,21 +289,55 @@ fn render_markdown_with_link_urls(
                 image_alt.clear();
             }
             Event::End(TagEnd::Image) => {
-                let alt = if image_alt.trim().is_empty() {
+                let alt_trimmed = image_alt.trim().to_string();
+                let alt = if alt_trimmed.is_empty() {
                     "image".to_string()
                 } else {
-                    image_alt.trim().to_string()
+                    alt_trimmed.clone()
                 };
-                let label = if let Some(url) = image_url.take() {
-                    format!("[image: {}] ({})", alt, url)
-                } else {
-                    format!("[image: {}]", alt)
-                };
-                if in_table {
-                    current_cell.push_str(&label);
-                } else {
-                    ensure_blockquote_prefix(&mut current_spans, blockquote_depth);
-                    current_spans.push(Span::styled(label, Style::default().fg(md_dim_color())));
+                let url = image_url.take();
+                let mut rendered_inline = false;
+                if !in_table
+                    && let Some(ref raw_url) = url
+                    && let Some(local_path) = resolve_local_markdown_image_path(raw_url)
+                    && mermaid::image_protocol_available()
+                    && let Some((hash, width, height)) =
+                        mermaid::register_markdown_image_with_dims(&local_path)
+                {
+                    let chat_width = max_width.unwrap_or(80).clamp(20, u16::MAX as usize) as u16;
+                    let (rows, cols) = mermaid::inline_fit_geometry(width, height, chat_width, 28);
+                    flush_current_line_with_alignment(
+                        &mut lines,
+                        &mut current_spans,
+                        structured_markdown_alignment(
+                            blockquote_depth,
+                            &list_stack,
+                            in_definition_list,
+                            in_footnote_definition,
+                        ),
+                    );
+                    lines.extend(mermaid::inline_image_placeholder_lines(hash, rows, cols));
+                    if !alt_trimmed.is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            format!("  {}", alt_trimmed),
+                            Style::default().fg(md_dim_color()),
+                        )));
+                    }
+                    rendered_inline = true;
+                }
+                if !rendered_inline {
+                    let label = if let Some(url) = url {
+                        format!("[image: {}] ({})", alt, url)
+                    } else {
+                        format!("[image: {}]", alt)
+                    };
+                    if in_table {
+                        current_cell.push_str(&label);
+                    } else {
+                        ensure_blockquote_prefix(&mut current_spans, blockquote_depth);
+                        current_spans
+                            .push(Span::styled(label, Style::default().fg(md_dim_color())));
+                    }
                 }
                 in_image = false;
                 image_alt.clear();
@@ -424,87 +490,24 @@ fn render_markdown_with_link_urls(
                 code_block_content.clear();
             }
             Event::End(TagEnd::CodeBlock) => {
-                // Check if this is a mermaid diagram
-                let is_mermaid = should_render_mermaid_block(code_block_lang.as_deref());
-
-                if is_mermaid {
+                let lang = code_block_lang.as_deref();
+                let diagram = if should_render_mermaid_block(lang) {
                     dbg_mermaid_blocks += 1;
-                    // Render mermaid diagram.
-                    // In streaming mode this updates only the ephemeral preview entry.
-                    let terminal_width = max_width.and_then(|w| u16::try_from(w).ok());
-                    let result = if streaming_mode {
-                        mermaid::render_mermaid_deferred_with_stream_scope(
-                            &code_block_content,
-                            terminal_width,
-                            dbg_mermaid_blocks as u64,
-                        )
-                    } else if deferred_mermaid_mode {
-                        mermaid::render_mermaid_deferred_with_registration(
-                            &code_block_content,
-                            terminal_width,
-                            mermaid_should_register_active(),
-                        )
-                    } else if !mermaid_should_register_active() {
-                        Some(mermaid::render_mermaid_untracked(
-                            &code_block_content,
-                            terminal_width,
-                        ))
-                    } else {
-                        Some(mermaid::render_mermaid_sized(
-                            &code_block_content,
-                            terminal_width,
-                        ))
-                    };
-                    match result {
-                        Some(result) => {
-                            if streaming_mode
-                                && let mermaid::RenderResult::Image {
-                                    hash,
-                                    width,
-                                    height,
-                                    ..
-                                } = &result
-                            {
-                                mermaid::set_streaming_preview_diagram(
-                                    *hash, *width, *height, None,
-                                );
-                            }
-                            let mermaid_lines = mermaid::result_to_lines(result, max_width);
-                            lines.extend(mermaid_lines);
-                        }
-                        None => {
-                            lines.push(mermaid_sidebar_placeholder(
-                                MERMAID_PENDING_PLACEHOLDER_TEXT,
-                            ));
-                        }
-                    }
+                    render_support::mermaid_block_lines(
+                        &code_block_content,
+                        max_width,
+                        streaming_mode.then_some(dbg_mermaid_blocks as u64),
+                    )
                 } else {
-                    // Render code block with syntax highlighting (cached)
-                    let highlighted =
-                        highlight_code_cached(&code_block_content, code_block_lang.as_deref());
-
-                    let lang_label = code_block_lang.as_deref().unwrap_or("");
-                    // Add header
-                    lines.push(
-                        Line::from(Span::styled(
-                            format!("┌─ {} ", lang_label),
-                            Style::default().fg(md_dim_color()),
-                        ))
-                        .left_aligned(),
-                    );
-
-                    // Add code lines
-                    for hl_line in highlighted {
-                        let mut spans =
-                            vec![Span::styled("│ ", Style::default().fg(md_dim_color()))];
-                        spans.extend(hl_line.spans);
-                        lines.push(Line::from(spans).left_aligned());
-                    }
-
-                    // Add footer
-                    lines.push(
-                        Line::from(Span::styled("└─", Style::default().fg(md_dim_color())))
-                            .left_aligned(),
+                    None
+                };
+                if let Some(diagram) = diagram {
+                    lines.extend(diagram);
+                } else {
+                    render_support::push_code_frame(
+                        &mut lines,
+                        lang,
+                        highlight_code_cached(&code_block_content, lang),
                     );
                 }
                 exit_centered_structured_block(&mut centered_blocks, lines.len());
@@ -682,6 +685,9 @@ fn render_markdown_with_link_urls(
                             (false, false) => Style::default().fg(text_color()),
                         }
                     };
+                    if let Some(color) = prose_color {
+                        style = style.fg(color);
+                    }
                     style = apply_inline_decorations(style, strike, !link_targets.is_empty());
                     ensure_blockquote_prefix(&mut current_spans, blockquote_depth);
                     current_spans.push(Span::styled(text.to_string(), style));
@@ -1088,6 +1094,45 @@ fn render_markdown_with_link_urls(
     lines
 }
 
+fn resolve_local_markdown_image_path(raw_url: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("data:")
+        || trimmed.starts_with("mailto:")
+    {
+        return None;
+    }
+
+    let without_scheme = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let clean = without_scheme
+        .split(['#', '?'])
+        .next()
+        .unwrap_or(without_scheme)
+        .trim();
+    if clean.is_empty() {
+        return None;
+    }
+
+    let expanded = if let Some(rest) = clean.strip_prefix("~/") {
+        let home = jcode_env::var_os("HOME")?;
+        std::path::PathBuf::from(home).join(rest)
+    } else {
+        std::path::PathBuf::from(clean)
+    };
+
+    let ext = expanded.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg"
+    ) {
+        return None;
+    }
+
+    expanded.is_file().then_some(expanded)
+}
+
 #[cfg(test)]
 mod link_url_tests {
     use super::*;
@@ -1120,6 +1165,48 @@ mod link_url_tests {
             !default_lines
                 .iter()
                 .any(|line| line.to_string().contains("https://"))
+        );
+    }
+
+    #[test]
+    fn resolve_local_markdown_image_path_filters_remote_and_non_image_urls() {
+        assert!(resolve_local_markdown_image_path("https://example.com/a.png").is_none());
+        assert!(resolve_local_markdown_image_path("http://example.com/a.png").is_none());
+        assert!(resolve_local_markdown_image_path("data:image/png;base64,AAAA").is_none());
+        assert!(resolve_local_markdown_image_path("/nonexistent/path/image.png").is_none());
+        assert!(resolve_local_markdown_image_path("").is_none());
+    }
+
+    #[cfg(feature = "mermaid")]
+    #[test]
+    fn local_markdown_image_renders_inline_placeholder_when_protocol_available() {
+        // Minimal valid 1x1 PNG
+        const PNG_1X1: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let img_path = dir.path().join("sample.png");
+        std::fs::write(&img_path, PNG_1X1).expect("write png");
+
+        let md = format!("![Before / After]({})", img_path.display());
+        let lines = mermaid::with_image_protocol_override(Some(true), || {
+            render_markdown_with_width(&md, Some(80))
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|line| mermaid::parse_inline_image_placeholder(line).is_some()),
+            "expected inline image placeholder for local PNG"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.to_string().contains("Before / After")),
+            "expected alt caption below inline image"
         );
     }
 }

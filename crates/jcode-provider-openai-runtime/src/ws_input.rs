@@ -137,15 +137,20 @@ pub(super) fn log_ws_replayed_calls(items: &[Value], previous_output: &[Value]) 
 /// successful tool response. Erasing those items replays the assistant's calls
 /// on the next previous_response_id continuation and disrupts cache reuse.
 /// A nonempty final array remains authoritative.
+#[cfg(test)]
 pub(super) fn observe_ws_response_output(text: &str, output: &mut Vec<Value>) {
-    // Token deltas dominate the stream. Only completed output events need a
-    // second parse for response-chain bookkeeping.
+    // Wire adapter for existing fixtures. Production passes the already parsed
+    // envelope to observe_ws_response_output_event instead of parsing again.
     if !text.contains("response.output_item.done") && !text.contains("response.completed") {
         return;
     }
     let Ok(event) = serde_json::from_str::<Value>(text) else {
         return;
     };
+    observe_ws_response_output_event(&event, output);
+}
+
+pub(super) fn observe_ws_response_output_event(event: &Value, output: &mut Vec<Value>) {
     match event.get("type").and_then(Value::as_str) {
         Some("response.output_item.done") => {
             if let Some(item) = event.get("item") {
@@ -185,12 +190,30 @@ pub(super) fn persistent_ws_incremental_items(
     let mut skipped_items = 0usize;
     // Consume matches once, so an additional identical client-injected message
     // is not lost. Never remove unrelated assistant messages or tool calls.
-    let mut remaining: Vec<Value> = previous_output.iter().map(replay_identity).collect();
+    let mut remaining: Vec<_> = previous_output
+        .iter()
+        .map(|item| {
+            let raw = replay_identity(item);
+            // Previous_response_id already owns the raw answer. The canonical
+            // transcript contains its rendered links, not opaque source IDs.
+            let displayed = raw
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|text| raw["role"] == "assistant" && text.contains('\u{e200}'))
+                .map(|_| {
+                    let text = jcode_provider_openai::stream::ResponseText::rendered_message(item);
+                    serde_json::json!({"type":"message", "role":"assistant", "text":text})
+                });
+            (raw, displayed)
+        })
+        .collect();
     let incremental_items = input[start_index..]
         .iter()
         .filter_map(|item| {
             let identity = replay_identity(item);
-            if let Some(index) = remaining.iter().position(|output| *output == identity) {
+            if let Some(index) = remaining.iter().position(|(raw, displayed)| {
+                *raw == identity || displayed.as_ref() == Some(&identity)
+            }) {
                 remaining.remove(index);
                 skipped_items += 1;
                 None

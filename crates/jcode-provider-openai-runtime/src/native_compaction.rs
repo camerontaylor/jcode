@@ -13,10 +13,17 @@ fn compaction_usage(body: &Value) -> Option<jcode_provider_core::SimpleCompletio
         return None;
     };
     Some(jcode_provider_core::SimpleCompletionUsage {
+        // Background compaction can outlive the active MultiProvider route.
+        request_provider: Some("openai".into()),
+        resolved_model: jcode_provider_core::nonempty_response_model(
+            body.get("model").and_then(Value::as_str),
+        )
+        .map(str::to_owned),
         input_tokens,
         output_tokens,
         cache_read_input_tokens,
         cache_creation_input_tokens,
+        ..Default::default()
     })
 }
 
@@ -34,10 +41,17 @@ impl OpenAIProvider {
             );
         }
 
+        let requested_model = self.model.read().await.clone();
+        let model = self.model_id().await;
         let access_token =
             openai_access_token(self.refresh_account_label(), &self.credentials).await?;
         let creds = self.credentials.read().await;
+        anyhow::ensure!(
+            access_token == creds.access_token,
+            "OpenAI credentials changed before compaction"
+        );
         let is_chatgpt_mode = Self::is_chatgpt_mode(&creds);
+        let mut recorder = openai_stream_runtime::UsageRecorder::new(&creds, model.clone(), None);
         let account_id = creds.account_id.clone();
         let url = Self::responses_compact_url(&creds);
         drop(creds);
@@ -86,11 +100,7 @@ impl OpenAIProvider {
         }
 
         let response = builder
-            .json(&serde_json::json!({
-                "model": self.model_id().await,
-                "input": input,
-                "store": false,
-            }))
+            .json(&serde_json::json!({"model":model, "input":input, "store":false}))
             .send()
             .await
             .context("Failed to send OpenAI compact request")?;
@@ -105,7 +115,12 @@ impl OpenAIProvider {
             .json()
             .await
             .context("Failed to parse OpenAI compact response")?;
-        parse_compaction_response(&body)
+        recorder.observe_response(&body).await;
+        let mut result = parse_compaction_response(&body)?;
+        if let Some(usage) = result.usage.as_mut() {
+            usage.requested_model = Some(requested_model);
+        }
+        Ok(result)
     }
 }
 
@@ -175,6 +190,30 @@ mod tests {
     }
 
     #[test]
+    fn native_compaction_uses_only_explicit_response_model() {
+        for (model, expected) in [
+            (serde_json::json!(" snapshot "), Some("snapshot")),
+            (serde_json::json!(""), None),
+            (serde_json::json!("  "), None),
+            (Value::Null, None),
+            (serde_json::json!(17), None),
+        ] {
+            let usage = compaction_usage(&serde_json::json!({
+                "model": model,
+                "usage": {"input_tokens": 12}
+            }))
+            .unwrap();
+            assert_eq!(usage.requested_model, None);
+            assert_eq!(usage.resolved_model.as_deref(), expected);
+        }
+        let usage = compaction_usage(&serde_json::json!({
+            "usage": {"input_tokens": 12}
+        }))
+        .unwrap();
+        assert_eq!(usage.resolved_model, None);
+    }
+
+    #[test]
     fn native_compaction_preserves_inclusive_input_and_sparse_usage() {
         let usage = compaction_usage(&serde_json::json!({"usage": {
             "input_tokens": 120, "output_tokens": 8,
@@ -185,6 +224,11 @@ mod tests {
         assert_eq!(usage.output_tokens, Some(8));
         assert_eq!(usage.cache_read_input_tokens, Some(100));
         assert_eq!(usage.cache_creation_input_tokens, Some(5));
+        assert_eq!(usage.request_provider.as_deref(), Some("openai"));
+        assert_eq!(
+            usage.prompt("anthropic").unwrap().checked_tokens(),
+            Some(120)
+        );
         let sparse = compaction_usage(&serde_json::json!({"usage": {
             "input_tokens_details": {"cached_tokens": 0}
         }}))

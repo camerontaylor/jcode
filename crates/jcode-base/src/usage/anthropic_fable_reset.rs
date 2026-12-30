@@ -3,18 +3,26 @@
 
 use super::anthropic_reset::{authorize, fresh_access_token, get_json, reset_client};
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 
 const BASE: &str = "https://api.anthropic.com";
 const STATUS: &str = "/api/oauth/usage?cedar_ember=1&skip_spend=1";
 
+// Sorted field order preserves the legacy JSON map's wire bytes.
+#[derive(Serialize)]
+struct ResetRequest<'a> {
+    grant_id: &'a str,
+    program: &'static str,
+    request_id: &'a str,
+}
+
 struct InvalidateOnDrop<'a>(&'a str);
 
 impl Drop for InvalidateOnDrop<'_> {
     fn drop(&mut self) {
-        super::anthropic_reset::invalidate_anthropic_usage_reset_state(Some(self.0));
+        super::anthropic_reset::invalidate_anthropic_reset_cache(Some(self.0));
     }
 }
 
@@ -170,13 +178,19 @@ async fn redeem(
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
     }
+    let probe_started = std::time::Instant::now();
     let Some(before) = status(client, base, token).await? else {
         return Ok(false);
     };
     // A concurrent claimant cleared the quota. Retry is safe without spending
     // anything or erasing its possibly uncertain durable journal.
     if waited && !before.at_limit && before.exhausted.is_empty() {
-        super::anthropic_reset::invalidate_anthropic_usage_reset_state(Some(label));
+        super::anthropic_reset::invalidate_anthropic_reset_cache(Some(label));
+        crate::provider::models::clear_quota_unavailability_after_probe(
+            "claude",
+            label,
+            probe_started,
+        );
         return Ok(true);
     }
     let marker = root.join(format!("{key}.pending"));
@@ -206,8 +220,9 @@ async fn redeem(
     #[cfg(unix)]
     std::fs::File::open(root)?.sync_all()?;
     let _invalidate = InvalidateOnDrop(label);
+    let reset_started = std::time::Instant::now();
     let response = authorize(client.post(format!("{base}/api/organizations/{organization}/reset_rate_limits")), token)
-        .json(&serde_json::json!({"program":"cedar_ember", "grant_id":grant_id, "request_id":request_id}))
+        .json(&ResetRequest { grant_id: &grant_id, program: "cedar_ember", request_id: &request_id })
         .send().await.context("Fable reset outcome uncertain. Pending marker retained; check Claude Usage before reconciliation.")?;
     anyhow::ensure!(
         response.status().is_success(),
@@ -240,12 +255,39 @@ async fn redeem(
     // Only a confirmed successful claim plus fresh clear quota permits another
     // future automatic spend. Unknown outcomes remain suppressed across restarts.
     std::fs::remove_file(&marker)?;
+    crate::provider::models::clear_quota_unavailability_after_reset(
+        "claude",
+        Some(label),
+        reset_started,
+    );
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_request_matches_legacy_bytes_after_sources_drop_without_sending() {
+        for value in ["", "dummy-id", "雪\"\\\n\u{0000}"] {
+            let source = value.to_owned();
+            let expected = serde_json::to_vec(&serde_json::json!({
+                "program": "cedar_ember", "grant_id": source, "request_id": source
+            }))
+            .unwrap();
+            let builder = reqwest::Client::new()
+                .post("https://example.invalid/reset")
+                .json(&super::ResetRequest {
+                    grant_id: &source,
+                    program: "cedar_ember",
+                    request_id: &source,
+                });
+            drop(source);
+            let request = builder.build().unwrap();
+            assert_eq!(request.body().unwrap().as_bytes().unwrap(), expected);
+        }
+    }
+
     fn fixture() -> Status {
         serde_json::from_value(serde_json::json!({
             "eligible":true,"at_limit":true,"exhausted":["seven_day_overage_included"],
@@ -434,11 +476,25 @@ mod tests {
         let (base, seen, server) = mock(true, false).await;
         let dir = tempfile::tempdir().unwrap();
         let client = reset_client().unwrap();
+        let label = "fable-uncertain-claim";
+        crate::provider::record_provider_unavailable_for_account_label(
+            "claude",
+            Some(label),
+            "weekly limit",
+        );
         assert!(
-            redeem(&client, &base, "pinned-token", "one", dir.path())
+            redeem(&client, &base, "pinned-token", label, dir.path())
                 .await
                 .is_err()
         );
+        assert!(
+            crate::provider::provider_unavailability_detail_for_account_label(
+                "claude",
+                Some(label)
+            )
+            .is_some()
+        );
+        crate::provider::clear_claude_provider_unavailability_for_account_label(Some(label));
         // A new client has no process-local attempt state. The durable marker wins.
         assert!(
             !redeem(

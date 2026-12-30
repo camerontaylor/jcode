@@ -12,6 +12,8 @@ use crate::tui::info_widget::{MemoryState, StepStatus};
 use anyhow::Result;
 use std::sync::Arc;
 
+#[path = "remote_tests/focus.rs"]
+mod focus;
 #[path = "remote_tests/korean_input.rs"]
 mod korean_input;
 
@@ -63,7 +65,7 @@ fn ensure_test_jcode_home_if_unset() {
 
     static TEST_HOME: OnceLock<std::path::PathBuf> = OnceLock::new();
 
-    if std::env::var_os("JCODE_HOME").is_some() {
+    if jcode_env::var_os("JCODE_HOME").is_some() {
         return;
     }
 
@@ -73,106 +75,6 @@ fn ensure_test_jcode_home_if_unset() {
         path
     });
     crate::env::set_var("JCODE_HOME", path);
-}
-
-#[test]
-fn reload_handoff_active_when_server_flag_is_set() {
-    let state = RemoteRunState {
-        server_reload_in_progress: true,
-        ..RemoteRunState::default()
-    };
-
-    assert!(reconnect::reload_handoff_active(&state));
-}
-
-#[test]
-fn client_focus_defaults_to_true() {
-    let app = create_test_app();
-    assert!(
-        app.client_focused(),
-        "a freshly created client should start focused so terminals that never \
-         report focus events still animate/redraw normally"
-    );
-}
-
-#[test]
-fn idle_donut_pauses_while_unfocused() {
-    let mut app = create_test_app();
-
-    // Whether the donut runs while focused depends on the machine's perf tier
-    // and `display.idle_animation` config, so we do not assert the focused case
-    // absolutely. We only assert the invariant that matters for the swarm CPU
-    // regression: it must never run while the terminal is unfocused.
-    let redraw = app.set_client_focused(false);
-    assert!(
-        !redraw,
-        "losing focus should not request an immediate redraw"
-    );
-    assert!(!app.client_focused());
-    assert!(
-        !crate::tui::idle_donut_active(&app),
-        "idle animation must pause while the terminal is unfocused"
-    );
-
-    // Regaining focus requests a differential redraw so the window catches up
-    // without clearing and retransmitting every terminal cell.
-    app.force_full_redraw = false;
-    let redraw = app.set_client_focused(true);
-    assert!(redraw, "regaining focus should request a redraw");
-    assert!(app.client_focused());
-    assert!(
-        !app.force_full_redraw,
-        "focus changes must not force an expensive full-terminal repaint"
-    );
-}
-
-#[test]
-fn unfocused_redraw_warranted_tracks_live_activity() {
-    let mut app = create_test_app();
-    // `unfocused_redraw_warranted` is only consulted while unfocused, and the
-    // decorative donut is force-disabled when unfocused, so evaluate it in that
-    // state to mirror the run loop.
-    app.set_client_focused(false);
-
-    // Idle empty session: no live output to paint while unfocused.
-    assert!(
-        !app.unfocused_redraw_warranted(),
-        "an idle unfocused session has nothing changing worth a full-rate redraw"
-    );
-
-    // A streaming/processing session keeps painting even while unfocused so a
-    // visible-but-unfocused window in a tiling WM still shows live progress.
-    app.is_processing = true;
-    assert!(
-        app.unfocused_redraw_warranted(),
-        "a processing session should keep redrawing while unfocused"
-    );
-}
-
-#[test]
-fn client_interaction_restores_focus_so_scroll_redraws_at_full_rate() {
-    // Regression for the intermittent "can't scroll" bug. If a FocusGained is
-    // dropped (flaky under tiling WMs / multiplexers) the window can get stuck
-    // as "unfocused idle", which the run loop throttles to ~1 Hz. Any terminal
-    // input (key/mouse/scroll) is only delivered to the focused window, so it
-    // must restore the focused state and full-rate redraws immediately.
-    let mut app = create_test_app();
-
-    // Simulate a stuck-unfocused window (FocusLost seen, FocusGained dropped).
-    app.set_client_focused(false);
-    assert!(!app.client_focused());
-    assert!(
-        !app.unfocused_redraw_warranted(),
-        "an idle unfocused session is throttled to ~1 Hz redraws"
-    );
-
-    // A mouse-wheel / key event arrives: the terminal only routes input to the
-    // focused window, so interacting proves focus and must restore it.
-    app.note_client_interaction();
-    assert!(
-        app.client_focused(),
-        "interaction must restore focus so scrolling repaints at full rate"
-    );
 }
 
 include!("remote_tests/auth_mapping.rs");
@@ -235,7 +137,7 @@ fn reload_handoff_inactive_without_flag_or_marker() {
     // leak into the assertion.
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::TempDir::new().expect("create temp dir");
-    let prev_runtime = std::env::var_os("JCODE_RUNTIME_DIR");
+    let prev_runtime = jcode_env::var_os("JCODE_RUNTIME_DIR");
     crate::env::set_var("JCODE_RUNTIME_DIR", temp.path());
 
     let inactive = !reconnect::reload_handoff_active(&RemoteRunState::default());
@@ -841,7 +743,7 @@ fn process_remote_followups_pauses_auto_reload_after_repeated_attempts() {
 fn handle_post_connect_dispatches_reload_followup_even_if_history_snapshot_looks_busy() {
     let _guard = crate::storage::lock_test_env();
     let temp_home = tempfile::TempDir::new().expect("create temp home");
-    let prev_home = std::env::var_os("JCODE_HOME");
+    let prev_home = jcode_env::var_os("JCODE_HOME");
     crate::env::set_var("JCODE_HOME", temp_home.path());
 
     let session_id = "session_reload_busy_snapshot";
@@ -953,10 +855,8 @@ fn handle_server_event_applies_remote_memory_activity_snapshot() {
     crate::memory::clear_activity();
 }
 
-/// Reproduces the "stuck on loading session…" bug and verifies the watchdog
-/// recovers it: a remote connection that never receives the bootstrap History
-/// event (so `has_loaded_history()` stays false) must re-request `GetHistory`
-/// once it has waited past the recovery delay, instead of staying stuck forever.
+/// Exercise the real tick: previously the unloaded-history gate returned
+/// before the watchdog could ever request recovery on a stuck connection.
 #[test]
 fn remote_history_watchdog_rerequests_history_when_stuck() {
     use std::time::{Duration, Instant};
@@ -979,19 +879,18 @@ fn remote_history_watchdog_rerequests_history_when_stuck() {
         let mut reader = tokio::io::BufReader::new(reader);
 
         // First tick simply starts tracking the wait; no re-request yet.
-        let first = super::recover_stuck_remote_history(&mut app, &mut remote).await;
-        assert!(!first, "first observation should only arm the watchdog");
+        super::handle_tick(&mut app, &mut remote).await;
         assert!(app.remote_history_wait_started.is_some());
         assert_eq!(app.remote_history_recovery_attempts, 0);
 
         // Simulate the connection having been stuck past the recovery delay.
         app.remote_history_wait_started = Instant::now().checked_sub(Duration::from_secs(60));
 
-        let redraw = super::recover_stuck_remote_history(&mut app, &mut remote).await;
-        reader
-            .read_line(&mut line)
+        let redraw = super::handle_tick(&mut app, &mut remote).await;
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
             .await
-            .expect("history re-request should be readable by peer");
+            .expect("tick must reach watchdog before returning")
+            .unwrap();
         (redraw, app.remote_history_recovery_attempts)
     });
 
@@ -1042,8 +941,7 @@ fn remote_history_watchdog_does_not_rerequest_while_frame_is_arriving() {
         );
         assert!(remote.has_buffered_inbound_frame());
 
-        let redraw = super::recover_stuck_remote_history(&mut app, &mut remote).await;
-        assert!(!redraw, "in-flight history should not trigger recovery");
+        super::handle_tick(&mut app, &mut remote).await;
         assert_eq!(app.remote_history_recovery_attempts, 0);
 
         let mut line = String::new();
@@ -1169,6 +1067,51 @@ fn forward_pending_reasoning_effort_sends_effort_request_to_server() {
         Some("high"),
         "requested effort should be tracked optimistically for the UI"
     );
+    assert!(
+        app.suppress_next_reasoning_effort_message,
+        "picker-staged effort should suppress the duplicate Reasoning effort transcript line"
+    );
+
+    // The companion ReasoningEffortChanged event should update state without
+    // emitting a second transcript message after ModelChanged.
+    rt.block_on(async {
+        let mut remote = crate::tui::backend::RemoteConnection::dummy();
+        super::server_events::handle_server_event(
+            &mut app,
+            crate::protocol::ServerEvent::ReasoningEffortChanged {
+                id: 1,
+                effort: Some("high".to_string()),
+                model: Some("gpt-5.5".to_string()),
+                error: None,
+            },
+            &mut remote,
+        );
+        assert!(
+            !app.display_messages
+                .iter()
+                .any(|msg| msg.content.contains("Reasoning effort →")),
+            "picker-staged ReasoningEffortChanged should not duplicate the model switch message"
+        );
+
+        // A subsequent standalone ReasoningEffortChanged (e.g. from `/effort`)
+        // must still announce the change in the transcript.
+        super::server_events::handle_server_event(
+            &mut app,
+            crate::protocol::ServerEvent::ReasoningEffortChanged {
+                id: 2,
+                effort: Some("medium".to_string()),
+                model: None,
+                error: None,
+            },
+            &mut remote,
+        );
+    });
+    assert!(
+        app.display_messages
+            .iter()
+            .any(|msg| msg.content.contains("✓ Reasoning effort → Medium")),
+        "standalone ReasoningEffortChanged should still appear in the transcript"
+    );
 }
 
 /// The dispatcher must be a no-op when no effort variant was staged (plain
@@ -1271,59 +1214,15 @@ fn remote_embedded_known_slash_commands_are_sent_as_prompt_text() {
     );
 }
 
-#[test]
-fn remote_multiple_known_slash_commands_use_the_local_command_boundary() {
-    let mut app = create_test_app();
-    app.is_remote = true;
-    app.runtime_mode = crate::tui::app::AppRuntimeMode::RemoteClient;
-
-    let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let _guard = rt.enter();
-    let mut remote = crate::tui::backend::RemoteConnection::dummy();
-
-    rt.block_on(crate::tui::app::remote::submit_remote_slash_input(
-        &mut app,
-        &mut remote,
-        crate::tui::app::input::PreparedInput {
-            raw_input: "/help compact /test help".to_string(),
-            expanded: "/help compact /test help".to_string(),
-            images: vec![],
-        },
-    ))
-    .expect("known built-in slash commands should stay local");
-
-    let messages = app.display_messages();
-    assert_eq!(messages.len(), 2);
-    assert!(messages[0].content.contains("/compact"));
-    assert!(messages[1].content.contains("Usage: /test"));
-    assert!(!app.pending_turn);
-    assert!(!app.is_processing);
-}
-
-#[test]
-fn remote_submit_input_never_strands_a_local_pending_turn() {
-    // Safety net: any path that reaches `App::submit_input` while attached to a
-    // remote session must queue for the remote tick loop rather than set
-    // `pending_turn`, which only the local run loop consumes.
-    let mut app = create_test_app();
-    app.is_remote = true;
-    app.runtime_mode = crate::tui::app::AppRuntimeMode::RemoteClient;
-    app.input = "plain prompt".to_string();
-    app.cursor_pos = app.input.len();
-
-    app.submit_input();
-
-    assert!(
-        !app.pending_turn,
-        "remote submit_input must not set the local-only pending_turn flag"
-    );
-    assert_eq!(
-        app.queued_messages,
-        vec!["plain prompt".to_string()],
-        "the prompt should be queued for the remote tick loop"
-    );
-}
-
 include!("remote_tests/swarm_delivery.rs");
 
 include!("remote_tests/recall_cancellation.rs");
+
+#[path = "remote_tests/history_bootstrap.rs"]
+mod history_bootstrap;
+
+#[path = "remote_tests_additional_tests.rs"]
+mod additional_reload_handoff_active_when_server_flag_is_set;
+
+#[path = "remote_submission_routing_tests.rs"]
+mod submission_routing;

@@ -1,27 +1,53 @@
 /// Quality-first default for Claude-capable routes.
-pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
+pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-6";
+
+/// OpenRouter uses a vendor path and a dotted release number.
+pub const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-opus-5.6";
+
+/// A local profile has no configured or discovered chat model. This exact
+/// pre-dispatch diagnostic also crosses the worker boundary as plain text.
+pub const LOCAL_CHAT_MODEL_REQUIRED: &str = "No local chat model is selected. Load or install a model on the inference device, then run /refresh-model-list and choose its exact ID with /model.";
 
 /// Quality-first default for OpenAI-capable routes.
-pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.1-sol";
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.3-astra";
+
+/// First alternative for a ChatGPT login whose plan excludes the bootstrap model.
+pub const CHATGPT_PLAN_ALTERNATIVE: &str = "gpt-6-luna";
+
+/// Only constructed by the tenant transport for a pre-stream HTTP rejection.
+/// Never use matching provider prose as permission to resubmit a turn.
+#[derive(Debug)]
+pub struct ChatGptModelUnavailable;
+
+impl std::fmt::Display for ChatGptModelUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This model isn't available on your ChatGPT account. Use /model to choose an available model, then resend.")
+    }
+}
+
+impl std::error::Error for ChatGptModelUnavailable {}
 
 /// Available Claude models used by model lists and provider routing.
 ///
 /// NOTE: The Mythos preview family was retired by Anthropic and 404s, so it is
-/// intentionally NOT listed here. `claude-fable-5` was briefly retired but is
-/// live again. Opus 5.5 launched 2026-09-22. The list is curated best-first;
-/// position 0 is the flagship used for post-login default selection.
+/// intentionally NOT listed here. This is the offline fallback, not an
+/// allowlist. Account-scoped live catalogs take precedence.
 pub const ALL_CLAUDE_MODELS: &[&str] = &[
-    "claude-opus-5-5",
     DEFAULT_CLAUDE_MODEL,
+    "claude-opus-5-5",
     "claude-opus-5",
+    "claude-fable-5-2",
     "claude-fable-5-1",
     "claude-fable-5",
     "claude-opus-4-8",
     "claude-opus-4-6",
     "claude-opus-4-6[1m]",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5-5",
     "claude-sonnet-5",
     "claude-sonnet-4-6",
     "claude-sonnet-4-6[1m]",
+    "claude-haiku-5-5",
     "claude-haiku-4-5",
     "claude-opus-4-5",
     "claude-sonnet-4-5",
@@ -60,12 +86,15 @@ pub fn is_openai_api_only_pro_model(model: &str) -> bool {
 }
 
 pub const ALL_OPENAI_MODELS: &[&str] = &[
-    // GPT-6 Astra: newest OpenAI flagship (live on api.openai.com and
-    // OpenRouter as of 2026-09). Listed explicitly because the frontier
-    // auto-promoter only accepts bare numeric ids and would skip the suffix.
-    // GPT-6.1 Sol (2026-10-16): latest generation and the default.
+    // Account catalogs may offer only a subset of these release profiles.
     DEFAULT_OPENAI_MODEL,
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
     "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-pro",
     // ChatGPT web-only route. The `[web]` suffix is intentionally part of the
@@ -118,8 +147,8 @@ mod gpt_5_6_catalog_tests {
         }
         assert!(is_openai_api_only_pro_model("gpt-5.6-pro"));
         assert!(!is_openai_api_only_pro_model("gpt-5.6-sol"));
-        assert_eq!(DEFAULT_OPENAI_MODEL, "gpt-6.1-sol");
-        assert_eq!(ALL_OPENAI_MODELS[0], "gpt-6.1-sol");
+        assert_eq!(DEFAULT_OPENAI_MODEL, "gpt-6.3-astra");
+        assert_eq!(ALL_OPENAI_MODELS[0], DEFAULT_OPENAI_MODEL);
     }
 }
 
@@ -150,9 +179,46 @@ pub fn provider_key_from_hint(provider_hint: Option<&str>) -> Option<&'static st
     }
 }
 
+/// Transient rows from a loading picker are not upstream model identifiers.
+/// Match only the UI labels, not providers whose actual model IDs contain
+/// words like `loading` or `refreshing`.
+pub fn is_model_picker_placeholder(model: &str) -> bool {
+    let model = model.trim();
+    let Some(label) = model
+        .strip_suffix('…')
+        .or_else(|| model.strip_suffix("..."))
+    else {
+        return false;
+    };
+    [
+        "loading models",
+        "refreshing models",
+        "updating model list",
+        "refreshing model list",
+    ]
+    .iter()
+    .any(|name| label.trim_end().eq_ignore_ascii_case(name))
+}
+
 pub fn is_listable_model_name(model: &str) -> bool {
     let trimmed = model.trim();
-    !trimmed.is_empty() && !matches!(trimmed, "copilot models" | "openrouter models")
+    !trimmed.is_empty()
+        && !matches!(trimmed, "copilot models" | "openrouter models")
+        && !is_model_picker_placeholder(trimmed)
+}
+
+#[test]
+fn picker_placeholders_are_not_catalog_entries() {
+    for label in [
+        "Loading models…",
+        " loading models... ",
+        "Updating model list…",
+    ] {
+        assert!(!is_listable_model_name(label));
+    }
+    for model in ["gpt-future-2099", "loading-models", "loading models v2"] {
+        assert!(is_listable_model_name(model));
+    }
 }
 
 fn model_id_for_capability_lookup(model: &str, provider: Option<&str>) -> (String, bool) {
@@ -183,6 +249,7 @@ fn copilot_context_limit_for_model(model: &str) -> usize {
         m if m.starts_with("gemini-2.0-flash") => 1_000_000,
         m if m.starts_with("gemini-2.5") => 1_000_000,
         m if m.starts_with("gemini-3") => 1_000_000,
+        m if m.starts_with("gemini-4") => 1_000_000,
         _ => 128_000,
     }
 }
@@ -332,6 +399,7 @@ pub fn context_limit_for_model_with_provider_and_cache(
     if model.starts_with("gemini-2.0-flash")
         || model.starts_with("gemini-2.5")
         || model.starts_with("gemini-3")
+        || model.starts_with("gemini-4")
     {
         return Some(1_000_000);
     }
@@ -564,9 +632,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn newest_claude_is_listed_first_and_is_the_default() {
-        assert_eq!(ALL_CLAUDE_MODELS.first().copied(), Some("claude-opus-5-5"));
-        assert_eq!(DEFAULT_CLAUDE_MODEL, "claude-opus-5-5");
+    fn default_claude_is_listed_first() {
+        assert_eq!(
+            ALL_CLAUDE_MODELS.first().copied(),
+            Some(DEFAULT_CLAUDE_MODEL)
+        );
+        assert_eq!(DEFAULT_CLAUDE_MODEL, "claude-opus-5-6");
         assert!(ALL_CLAUDE_MODELS.contains(&"claude-opus-5"));
         assert!(ALL_CLAUDE_MODELS.contains(&DEFAULT_CLAUDE_MODEL));
         assert!(!ALL_CLAUDE_MODELS.contains(&"claude-opus-5-5[1m]"));
@@ -578,6 +649,38 @@ mod tests {
             ALL_OPENAI_MODELS.first().copied(),
             Some(DEFAULT_OPENAI_MODEL)
         );
+    }
+
+    /// Regression: a live Claude model missing from the bundled list has no
+    /// Claude OAuth/API route until the account catalog has been fetched, so
+    /// the picker could only offer it through some other provider that lists
+    /// the same id (a user picking Fable 5.2 landed on an OpenAI-compatible
+    /// endpoint instead of their Claude subscription).
+    #[test]
+    fn bundled_claude_list_covers_live_generations() {
+        for model in [
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-6",
+            "claude-fable-5-2",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ] {
+            assert!(ALL_CLAUDE_MODELS.contains(&model), "{model} missing");
+            assert_eq!(provider_for_model(model), Some("claude"), "{model}");
+            assert_eq!(
+                context_limit_for_model_with_provider(model, Some("claude")),
+                Some(1_000_000),
+                "{model}"
+            );
+            assert_eq!(
+                crate::anthropic::anthropic_max_output_tokens(model),
+                128_000,
+                "{model}"
+            );
+        }
+        let position = |model: &str| ALL_CLAUDE_MODELS.iter().position(|m| *m == model);
+        assert!(position("claude-fable-5-2") < position("claude-fable-5-1"));
     }
 
     #[test]

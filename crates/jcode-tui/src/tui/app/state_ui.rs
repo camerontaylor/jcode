@@ -1,18 +1,30 @@
+#[path = "state_ui_display_stats.rs"]
+mod display_stats;
+
 #[path = "state_ui_count_format.rs"]
 mod count_format;
 use super::state_ui_storage::infer_spawned_session_startup_hints;
+#[path = "state_ui_reload_input.rs"]
+mod reload_input;
+
 use super::*;
 use crate::tui::ui::tools_ui;
 use crate::tui::{TuiState, backend};
 use count_format::*;
 
+#[derive(Default)]
 pub(super) struct RestoredReloadInput {
     pub input: String,
     pub cursor: usize,
     pub pending_images: Vec<(String, String)>,
     pub submit_on_restore: bool,
+    pub review_if_hosted: bool,
+    // None distinguishes legacy snapshots which mixed sent and unsent input.
+    pub hosted_drafts: Option<Vec<hosted_input::Draft>>,
     pub queued_messages: Vec<String>,
+    pub queued_images: Vec<(String, String)>,
     pub queued_commands: Vec<String>,
+    pub queued_command_attachments: Vec<Vec<(String, String)>>,
     pub hidden_queued_system_messages: Vec<String>,
     pub startup_status_notice: Option<String>,
     pub startup_display_message: Option<(String, String)>,
@@ -29,50 +41,10 @@ pub(super) struct RestoredReloadInput {
     pub todo_confidence_spike_challenged: bool,
     pub last_todo_ownership_fingerprint: Option<String>,
     pub final_response_todo_fingerprint: Option<String>,
-    pub last_auto_poke_fingerprint: Option<String>,
-    pub auto_poke_attempts: u8,
+    pub peer_poke_fingerprint: Option<String>,
 }
 
 impl App {
-    /// Publish attachments immediately, without waiting for a history refresh.
-    /// The user prompt must already have been echoed into the transcript.
-    pub(super) fn publish_user_image_previews(&mut self, images: &[(String, String)]) {
-        let Some(ordinal) = self
-            .display_messages
-            .iter()
-            .filter(|message| {
-                message.effective_role() == "user"
-                    && !crate::session::is_attached_image_label_text(&message.content)
-            })
-            .count()
-            .checked_sub(1)
-        else {
-            return;
-        };
-        let anchor = Some(crate::session::RenderedImageAnchor::UserPrompt { ordinal });
-        let previews = images
-            .iter()
-            .filter(|(media_type, data)| {
-                !media_type.is_empty()
-                    && !data.is_empty()
-                    && !self.remote_side_pane_images.iter().any(|existing| {
-                        existing.anchor == anchor
-                            && existing.media_type == *media_type
-                            && existing.data == *data
-                    })
-            })
-            .map(|(media_type, data)| crate::session::RenderedImage {
-                media_type: media_type.clone(),
-                data: data.clone(),
-                label: None,
-                source: crate::session::RenderedImageSource::UserInput,
-                anchor: anchor.clone(),
-                history_message_index: None,
-            })
-            .collect();
-        self.append_live_inline_images(previews);
-    }
-
     pub(super) fn append_live_inline_images(
         &mut self,
         images: Vec<crate::session::RenderedImage>,
@@ -84,62 +56,6 @@ impl App {
         self.invalidate_side_pane_images_signature();
         self.update_pinned_images_auto_hide();
         true
-    }
-
-    fn recompute_display_message_stats(&mut self) {
-        self.display_edit_line_counts = self.display_messages.iter().fold((0, 0), |counts, msg| {
-            let (added, removed) = super::terminal_title::edit_line_counts(msg);
-            (counts.0 + added, counts.1 + removed)
-        });
-        self.display_user_message_count = self
-            .display_messages
-            .iter()
-            .filter(|message| message.effective_role() == "user")
-            .count();
-        self.display_edit_tool_message_count = self
-            .display_messages
-            .iter()
-            .filter(|message| Self::display_message_is_edit_tool(message))
-            .count();
-    }
-
-    /// Whether a single display message counts as an edit-tool message for the
-    /// incrementally-maintained `display_edit_tool_message_count`.
-    fn display_message_is_edit_tool(message: &DisplayMessage) -> bool {
-        message
-            .tool_data
-            .as_ref()
-            .map(|tool| tools_ui::is_edit_tool_name(&tool.name))
-            .unwrap_or(false)
-    }
-
-    /// Fold a single message into the cached display-message counters with the
-    /// given sign (+1 when added, -1 when removed). This keeps the counters
-    /// O(1) per mutation instead of rescanning the whole transcript via
-    /// `recompute_display_message_stats`, which made appending M messages one at
-    /// a time cumulatively O(M^2).
-    pub(super) fn adjust_display_message_stats(&mut self, message: &DisplayMessage, added: bool) {
-        let counts = super::terminal_title::edit_line_counts(message);
-        let update = |total: usize, count: usize| {
-            if added {
-                total.saturating_add(count)
-            } else {
-                total.saturating_sub(count)
-            }
-        };
-        self.display_edit_line_counts = (
-            update(self.display_edit_line_counts.0, counts.0),
-            update(self.display_edit_line_counts.1, counts.1),
-        );
-        let delta: isize = if added { 1 } else { -1 };
-        if message.effective_role() == "user" {
-            self.display_user_message_count =
-                (self.display_user_message_count as isize + delta).max(0) as usize;
-        }
-        if Self::display_message_is_edit_tool(message) {
-            self.display_edit_tool_message_count =
-                (self.display_edit_tool_message_count as isize + delta).max(0) as usize;
-        }
     }
 
     pub(super) fn active_client_session_id(&self) -> Option<&str> {
@@ -174,6 +90,20 @@ impl App {
         }
     }
 
+    /// Record this client PID's active session without overwriting the global
+    /// last-focused session marker (safe for unfocused background clients).
+    pub(super) fn note_client_session_only(&self) {
+        if crate::tui::is_ssh_remote() {
+            return;
+        }
+        let Some(session_id) = self.active_client_session_id() else {
+            return;
+        };
+        if let Err(error) = crate::client_focus::remember_current_client_session(session_id) {
+            crate::logging::debug(&format!("Could not record active client session: {error}"));
+        }
+    }
+
     pub(super) fn note_client_interaction(&mut self) {
         self.wake_idle_hibernation();
         // Every key/mouse/paste event routes through here, which makes this the
@@ -187,10 +117,17 @@ impl App {
         // wrongly stuck as "unfocused idle". In that state the run loop throttles
         // repaints to ~1 Hz, so scrolling updates state but the screen only
         // repaints about once a second -- the intermittent "can't scroll" bug.
+        if !self.client_focus_confirmed {
+            self.client_focus_confirmed = true;
+            crate::tui::focus_carryover::confirm();
+        }
         if !self.client_focused {
             self.set_client_focused(true);
-        }
-        if !crate::perf::tui_policy().enable_focus_change {
+        } else {
+            // Keep the last-focused session file aligned with active input
+            // (debounced by CLIENT_FOCUS_RECORD_DEBOUNCE) so a missed
+            // FocusGained or external write cannot break push-to-talk routing
+            // until the user focuses away and returns.
             self.note_client_focus(false);
         }
     }
@@ -208,20 +145,57 @@ impl App {
     /// backend here. Doing so sends an ED2 clear followed by every terminal cell on
     /// each tab switch, which makes focus changes visibly lag on large terminals.
     pub(super) fn set_client_focused(&mut self, focused: bool) -> bool {
+        // Every caller acts on a focus report or an input event.
+        if !self.client_focus_confirmed {
+            self.client_focus_confirmed = true;
+            crate::tui::focus_carryover::confirm();
+        }
         if self.client_focused == focused {
             return false;
         }
         self.client_focused = focused;
+        crate::tui::focus_carryover::record(focused);
         crate::tui::cloud_git::note_client_focus(focused);
         if focused {
             // Schedule an immediate differential frame so a newly-focused window
             // catches up and resumes animation timing from "now".
             self.note_client_focus(true);
+            // The todo poll runs slowly while unfocused, so catch up now.
+            self.request_remote_todos_refresh_soon();
             true
         } else {
             false
         }
     }
+
+    /// Stop presuming focus that nothing has confirmed.
+    ///
+    /// A client starts out assuming it is focused, because a terminal reports
+    /// focus *changes* only and some terminals report nothing at all. A window
+    /// that started in the background, or re-executed from a build that did
+    /// not carry its focus state over, therefore stays "focused" until the
+    /// user visits it. Measured on such a window on a hidden workspace: 13
+    /// full frames and about 55 wakeups a second animating swarm spinners.
+    ///
+    /// If neither a focus report nor a single key, mouse or paste event has
+    /// arrived after [`Self::PRESUMED_FOCUS_TIMEOUT`], treat the window as
+    /// unfocused. Any later input or focus report restores it at once, and a
+    /// client that has been confirmed once is never expired, so terminals
+    /// without focus reporting keep today's behaviour after the first key.
+    /// Confirmation is carried across a re-exec, so a window the user is
+    /// only watching is not demoted two minutes after every reload.
+    pub(super) fn expire_presumed_focus(&mut self) {
+        if self.client_focus_confirmed
+            || !self.client_focused
+            || self.app_started.elapsed() < Self::PRESUMED_FOCUS_TIMEOUT
+        {
+            return;
+        }
+        self.set_client_focused(false);
+    }
+
+    pub(super) const PRESUMED_FOCUS_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_secs(120);
 
     /// Whether a redraw is worth performing while the terminal is unfocused.
     ///
@@ -235,6 +209,8 @@ impl App {
     /// conditions, minus the purely decorative idle donut (gated off when unfocused).
     pub(crate) fn unfocused_redraw_warranted(&self) -> bool {
         crate::tui::periodic_redraw_required(self)
+            || self.voice_input.is_some()
+            || self.external_voice.is_some()
     }
 
     pub fn display_messages(&self) -> &[DisplayMessage] {
@@ -276,140 +252,6 @@ impl App {
         self.context_revision = self.context_revision.wrapping_add(1);
     }
 
-    pub(super) fn save_input_for_reload(&self, session_id: &str) {
-        let resume_prompt = self.rate_limit_pending_message.as_ref().filter(|pending| {
-            !pending.auto_retry
-                && !pending.is_system
-                && (!pending.content.trim().is_empty() || !pending.images.is_empty())
-        });
-        // A queued follow-up that was dequeued and is currently in flight lives
-        // only in `rate_limit_pending_message` (is_system). Without a scheduled
-        // retry reset, that shape has no dispatch path after a restore (the
-        // tick resend requires `rate_limit_reset`), so persist it back into
-        // the queued/hidden lists instead; the restored queue re-sends it once
-        // the turn is proven idle (issue #391).
-        let inflight_continuation = self.rate_limit_pending_message.as_ref().filter(|pending| {
-            pending.is_system
-                && self.rate_limit_reset.is_none()
-                && (!pending.content.trim().is_empty() || pending.system_reminder.is_some())
-        });
-        if self.input.is_empty()
-            && self.pending_images.is_empty()
-            && self.queued_messages.is_empty()
-            && self.queued_commands.is_empty()
-            && self.hidden_queued_system_messages.is_empty()
-            && self.interleave_message.is_none()
-            && self.pending_soft_interrupts.is_empty()
-            && self.pending_soft_interrupt_requests.is_empty()
-            && self.rate_limit_pending_message.is_none()
-            && resume_prompt.is_none()
-            && !self.observe_mode_enabled
-            && !self.split_view_enabled
-            && !self.todos_view_enabled
-            && !self.todo_confidence_spike_challenged
-            && self.last_todo_ownership_fingerprint.is_none()
-            && self.final_response_todo_fingerprint.is_none()
-            && self.last_auto_poke_fingerprint.is_none()
-        {
-            // Nothing to save, but a stale file from an earlier run could
-            // still hold old queued messages/input. Leaving it behind would
-            // resurrect that stale state on the next restore. Only remove
-            // clearly stale files: another client attached to the same session
-            // may have just saved ITS queued messages during the same reload
-            // handoff, and deleting a fresh file here would drop them.
-            if let Ok(jcode_dir) = crate::storage::jcode_dir() {
-                let path = jcode_dir.join(format!("client-input-{}", session_id));
-                let is_stale = std::fs::metadata(&path)
-                    .and_then(|meta| meta.modified())
-                    .ok()
-                    .and_then(|mtime| mtime.elapsed().ok())
-                    .is_some_and(|age| age > Duration::from_secs(300));
-                if is_stale {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-            return;
-        }
-        if let Ok(jcode_dir) = crate::storage::jcode_dir() {
-            let path = jcode_dir.join(format!("client-input-{}", session_id));
-            let rate_limit_reset_in_ms =
-                if resume_prompt.is_some() || inflight_continuation.is_some() {
-                    None
-                } else {
-                    self.rate_limit_reset.map(|reset| {
-                        let now = Instant::now();
-                        if reset <= now {
-                            0
-                        } else {
-                            (reset - now).as_millis().min(u64::MAX as u128) as u64
-                        }
-                    })
-                };
-            let rate_limit_pending_message =
-                if resume_prompt.is_some() || inflight_continuation.is_some() {
-                    None
-                } else {
-                    self.rate_limit_pending_message.as_ref().map(|pending| {
-                        serde_json::json!({
-                            "content": pending.content,
-                            "images": pending.images,
-                            "is_system": pending.is_system,
-                            "system_reminder": pending.system_reminder,
-                            "auto_retry": pending.auto_retry,
-                            "retry_attempts": pending.retry_attempts,
-                        })
-                    })
-                };
-            let mut queued_messages = self.queued_messages.clone();
-            let mut hidden_queued_system_messages = self.hidden_queued_system_messages.clone();
-            if let Some(pending) = inflight_continuation {
-                if !pending.content.trim().is_empty() {
-                    queued_messages.insert(0, pending.content.clone());
-                }
-                if let Some(reminder) = pending.system_reminder.clone() {
-                    hidden_queued_system_messages.insert(0, reminder);
-                }
-            }
-            let resume_input = resume_prompt.map(|pending| pending.content.as_str());
-            let resume_images = resume_prompt.map(|pending| pending.images.as_slice());
-            let rate_limit_reset_in_ms =
-                rate_limit_reset_in_ms.or_else(|| resume_prompt.map(|_| 0));
-            let pending_soft_interrupt_resend = self
-                .pending_soft_interrupt_requests
-                .iter()
-                .map(|(_, content)| content.clone())
-                .collect::<Vec<_>>();
-            let data = serde_json::json!({
-                "cursor": resume_input.map(|input| input.len()).unwrap_or(self.cursor_pos),
-                "input": resume_input.unwrap_or(self.input.as_str()),
-                "pending_images": resume_images.unwrap_or(self.pending_images.as_slice()).iter().map(|(media_type, data)| serde_json::json!({
-                    "media_type": media_type,
-                    "data": data,
-                })).collect::<Vec<_>>(),
-                "submit_on_restore": resume_prompt.is_some(),
-                "queued_messages": queued_messages,
-                "queued_commands": self.queued_commands,
-                "hidden_queued_system_messages": hidden_queued_system_messages,
-                "interleave_message": self.interleave_message,
-                "pending_soft_interrupts": self.pending_soft_interrupts,
-                "pending_soft_interrupt_resend": pending_soft_interrupt_resend,
-                "rate_limit_pending_message": rate_limit_pending_message,
-                "rate_limit_reset_in_ms": rate_limit_reset_in_ms,
-                "observe_mode_enabled": self.observe_mode_enabled,
-                "observe_page_markdown": self.observe_page_markdown,
-                "observe_page_updated_at_ms": self.observe_page_updated_at_ms,
-                "split_view_enabled": self.split_view_enabled,
-                "todos_view_enabled": self.todos_view_enabled,
-                "todo_confidence_spike_challenged": self.todo_confidence_spike_challenged,
-                "last_todo_ownership_fingerprint": self.last_todo_ownership_fingerprint,
-                "final_response_todo_fingerprint": self.final_response_todo_fingerprint,
-                "last_auto_poke_fingerprint": self.last_auto_poke_fingerprint,
-                "auto_poke_attempts": self.auto_poke_attempts,
-            });
-            let _ = std::fs::write(&path, data.to_string());
-        }
-    }
-
     pub(crate) fn save_startup_message_for_session(session_id: &str, message: String) {
         if message.trim().is_empty() {
             return;
@@ -438,7 +280,9 @@ impl App {
                 "split_view_enabled": false,
                 "todos_view_enabled": false,
             });
-            let _ = std::fs::write(&path, data.to_string());
+            if let Err(error) = std::fs::write(&path, data.to_string()) {
+                crate::logging::warn(&format!("Could not save reload input: {error}"));
+            }
         }
     }
 
@@ -453,11 +297,15 @@ impl App {
     pub(super) fn restore_input_for_reload(session_id: &str) -> Option<RestoredReloadInput> {
         let jcode_dir = crate::storage::jcode_dir().ok()?;
         let path = jcode_dir.join(format!("client-input-{}", session_id));
-        if !path.exists() {
+        let data = std::fs::read_to_string(&path).ok()?;
+        // Two viewers can read the same session's handoff during one update.
+        // Only the one that consumed it may restore the draft or submission.
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                crate::logging::warn(&format!("Could not claim restored input file: {error}"));
+            }
             return None;
         }
-        let data = std::fs::read_to_string(&path).ok()?;
-        let _ = std::fs::remove_file(&path);
 
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) {
             let input = value
@@ -495,16 +343,38 @@ impl App {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let queued_commands = value
-                .get("queued_commands")
-                .and_then(|v| v.as_array())
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(|s| s.to_string()))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let mut queued_commands = Vec::new();
+            let mut queued_command_attachments = Vec::new();
+            if let Some(commands) = value.get("queued_commands").and_then(|v| v.as_array()) {
+                let payloads = match value.get("queued_command_attachments") {
+                    None => None,
+                    Some(serde_json::Value::Array(slots)) => Some(slots),
+                    Some(_) => {
+                        crate::logging::warn("Invalid queued command attachment list");
+                        None
+                    }
+                };
+                // Pair by original slot so a malformed command cannot shift
+                // its attachments onto the next valid command.
+                for (index, command) in commands.iter().enumerate() {
+                    let Some(text) = command.as_str() else {
+                        continue;
+                    };
+                    let attachments = match payloads.and_then(|items| items.get(index)) {
+                        None => Vec::new(), // Legacy snapshots have no attachment slots.
+                        Some(items) => {
+                            serde::Deserialize::deserialize(items).unwrap_or_else(|error| {
+                                crate::logging::warn(&format!(
+                                    "Cannot restore attachments for queued command {index}: {error}"
+                                ));
+                                Vec::new()
+                            })
+                        }
+                    };
+                    queued_commands.push(text.to_owned());
+                    queued_command_attachments.push(attachments);
+                }
+            }
             let hidden_queued_system_messages = value
                 .get("hidden_queued_system_messages")
                 .and_then(|v| v.as_array())
@@ -562,6 +432,10 @@ impl App {
                 .get("rate_limit_pending_message")
                 .and_then(|pending| pending.as_object())
                 .map(|pending| super::PendingRemoteMessage {
+                    jarvis_voice: pending
+                        .get("jarvis_voice")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                     content: pending
                         .get("content")
                         .and_then(|v| v.as_str())
@@ -641,8 +515,28 @@ impl App {
                 cursor,
                 pending_images,
                 submit_on_restore,
+                review_if_hosted: value.get("review_if_hosted").and_then(|v| v.as_bool())
+                    == Some(true),
+                hosted_drafts: value.get("hosted_drafts").and_then(|drafts| {
+                    let mut drafts: Vec<hosted_input::Draft> =
+                        serde::Deserialize::deserialize(drafts).ok()?;
+                    drafts.retain(|d| d.session == session_id);
+                    Some(drafts)
+                }),
                 queued_messages,
+                queued_images: match value.get("queued_images") {
+                    None => Vec::new(),
+                    Some(images) => {
+                        serde_json::from_value(images.clone()).unwrap_or_else(|error| {
+                            crate::logging::warn(&format!(
+                                "Cannot restore queued image list: {error}"
+                            ));
+                            Vec::new()
+                        })
+                    }
+                },
                 queued_commands,
+                queued_command_attachments,
                 hidden_queued_system_messages,
                 startup_status_notice,
                 startup_display_message,
@@ -661,15 +555,10 @@ impl App {
                     .get("final_response_todo_fingerprint")
                     .and_then(|v| v.as_str())
                     .map(str::to_owned),
-                last_auto_poke_fingerprint: value
-                    .get("last_auto_poke_fingerprint")
+                peer_poke_fingerprint: value
+                    .get("peer_poke_fingerprint")
                     .and_then(|v| v.as_str())
                     .map(str::to_owned),
-                auto_poke_attempts: value
-                    .get("auto_poke_attempts")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0)
-                    .min(u8::MAX as u64) as u8,
                 last_todo_ownership_fingerprint: value
                     .get("last_todo_ownership_fingerprint")
                     .and_then(|v| v.as_str())
@@ -683,28 +572,7 @@ impl App {
         Some(RestoredReloadInput {
             input: input.to_string(),
             cursor,
-            pending_images: Vec::new(),
-            submit_on_restore: false,
-            queued_messages: Vec::new(),
-            queued_commands: Vec::new(),
-            hidden_queued_system_messages: Vec::new(),
-            startup_status_notice: None,
-            startup_display_message: None,
-            interleave_message: None,
-            pending_soft_interrupts: Vec::new(),
-            pending_soft_interrupt_resend: None,
-            rate_limit_pending_message: None,
-            rate_limit_reset: None,
-            observe_mode_enabled: false,
-            observe_page_markdown: String::new(),
-            observe_page_updated_at_ms: 0,
-            split_view_enabled: false,
-            todos_view_enabled: false,
-            todo_confidence_spike_challenged: false,
-            last_todo_ownership_fingerprint: None,
-            final_response_todo_fingerprint: None,
-            last_auto_poke_fingerprint: None,
-            auto_poke_attempts: 0,
+            ..Default::default()
         })
     }
 
@@ -869,18 +737,20 @@ impl App {
     }
 
     pub(super) fn toggle_centered_mode(&mut self) {
-        self.centered = !self.centered;
+        self.set_centered(!self.centered);
         let mode = if self.centered {
             "Centered"
         } else {
             "Left-aligned"
         };
         self.set_status_notice(format!("Layout: {}", mode));
-        self.prewarm_focused_side_panel();
     }
 
     pub fn set_centered(&mut self, centered: bool) {
         self.centered = centered;
+        if let Some(facts) = &mut self.replay_facts {
+            facts.centered_override = Some(centered);
+        }
         self.prewarm_focused_side_panel();
     }
 
@@ -979,10 +849,10 @@ impl App {
                 .map(|s| s.name.clone())
                 .collect(),
             session_id: self.provider_session_id.clone(),
-            input_tokens: self.streaming.streaming_input_tokens,
-            output_tokens: self.streaming.streaming_output_tokens,
-            cache_read_input_tokens: self.streaming.streaming_cache_read_tokens,
-            cache_creation_input_tokens: self.streaming.streaming_cache_creation_tokens,
+            input_tokens: self.cost.remote_call.usage.input_tokens,
+            output_tokens: self.cost.remote_call.usage.output_tokens,
+            cache_read_input_tokens: self.cost.remote_call.usage.cache_read_input_tokens,
+            cache_creation_input_tokens: self.cost.remote_call.usage.cache_creation_input_tokens,
             queued_messages: self.queued_messages.clone(),
         }
     }
@@ -1059,8 +929,16 @@ impl App {
                 let (_, writer) = stream.into_split();
                 let mut writer = writer;
 
-                let snapshot_json =
-                    serde_json::to_string(&initial_snapshot).unwrap_or_default() + "\n";
+                let mut snapshot_json = match serde_json::to_string(&initial_snapshot) {
+                    Ok(json) => json,
+                    Err(error) => {
+                        crate::logging::warn(&format!(
+                            "Cannot encode initial debug snapshot: {error}"
+                        ));
+                        continue;
+                    }
+                };
+                snapshot_json.push('\n');
                 if writer.write_all(snapshot_json.as_bytes()).await.is_ok() {
                     clients.lock().await.push(writer);
                 }
@@ -1192,26 +1070,31 @@ fn format_cache_stats(app: &App) -> String {
     let remote_cache_write = remote_usage
         .map(|usage| usage.cache_creation_input_tokens)
         .unwrap_or(0);
-    let reported = remote_cache_reported
-        .saturating_add(app.token_accounting.total_cache_reported_input_tokens);
-    let read = remote_cache_read.saturating_add(app.token_accounting.total_cache_read_tokens);
-    let write = remote_cache_write.saturating_add(app.token_accounting.total_cache_creation_tokens);
+    let reported =
+        remote_cache_reported.checked_add(app.token_accounting.total_cache_reported_input_tokens);
+    let read = remote_cache_read.checked_add(app.token_accounting.total_cache_read_tokens);
+    let write = remote_cache_write.checked_add(app.token_accounting.total_cache_creation_tokens);
     let optimal = app.token_accounting.total_cache_optimal_input_tokens;
     // Preserve per-request accounting across providers. Legacy history without an
     // explicit denominator remains unknown rather than guessing from aggregate writes.
     let effective_reported = remote_usage
         .map_or(Some(0), |usage| usage.cache_prompt_tokens)
-        .map(|prompt| prompt.saturating_add(app.token_accounting.total_cache_prompt_tokens));
-    let format_pct = |tokens, prompt: Option<u64>| {
+        .filter(|_| !app.token_accounting.cache_prompt_incomplete)
+        .and_then(|prompt| prompt.checked_add(app.token_accounting.total_cache_prompt_tokens));
+    let checked_count =
+        |tokens: Option<u64>| tokens.map(bold_count).unwrap_or_else(|| "unknown".into());
+    let format_pct = |tokens: Option<u64>, prompt: Option<u64>| {
         prompt
             .filter(|prompt| *prompt > 0)
-            .map(|prompt| format!("{}%", cache_ratio_pct(tokens, prompt)))
+            .zip(tokens)
+            .map(|(prompt, tokens)| format!("{}%", cache_ratio_pct(tokens, prompt)))
             .unwrap_or_else(|| "unknown (prompt accounting unavailable)".to_string())
     };
     let read_pct = format_pct(read, effective_reported);
     let write_pct = format_pct(write, effective_reported);
-    let optimal_pct =
-        (optimal > 0 && remote_cache_read == 0).then(|| cache_ratio_pct(read, optimal));
+    let optimal_pct = read
+        .filter(|_| optimal > 0 && remote_cache_read == 0 && effective_reported.is_some())
+        .map(|n| cache_ratio_pct(n, optimal));
     let cache_totals_source = match (
         remote_usage.is_some(),
         app.token_accounting.total_cache_prompt_tokens > 0,
@@ -1221,7 +1104,8 @@ fn format_cache_stats(app: &App) -> String {
         (false, true) => "client_observed_api_calls",
         (false, false) => "none_yet",
     };
-    let live_cache_telemetry = !app.kv_cache.current_api_usage_recorded
+    let live_cache_telemetry = !app.streaming.streaming_usage_call_reset_pending
+        && !app.kv_cache.current_api_usage_recorded
         && (app.streaming.streaming_cache_read_tokens.is_some()
             || app.streaming.streaming_cache_creation_tokens.is_some());
     let live_reported = if live_cache_telemetry {
@@ -1229,28 +1113,20 @@ fn format_cache_stats(app: &App) -> String {
     } else {
         0
     };
-    let reported_including_live = reported.saturating_add(live_reported);
-    let read_including_live = read.saturating_add(if live_cache_telemetry {
-        app.streaming.streaming_cache_read_tokens.unwrap_or(0)
-    } else {
-        0
-    });
-    let write_including_live = write.saturating_add(if live_cache_telemetry {
-        app.streaming.streaming_cache_creation_tokens.unwrap_or(0)
-    } else {
-        0
-    });
-    let live_prompt = if live_cache_telemetry {
-        crate::tui::info_widget::effective_prompt_tokens(
-            &app.kv_cache_provider_name(),
-            live_reported,
-            app.streaming.streaming_cache_read_tokens.unwrap_or(0),
-            app.streaming.streaming_cache_creation_tokens.unwrap_or(0),
-        )
-    } else {
-        0
+    let reported_including_live = reported.and_then(|n| n.checked_add(live_reported));
+    let including_live = |total: Option<u64>, tokens: Option<u64>| {
+        total.and_then(|n| n.checked_add(tokens.filter(|_| live_cache_telemetry).unwrap_or(0)))
     };
-    let prompt_including_live = effective_reported.map(|prompt| prompt.saturating_add(live_prompt));
+    let read_including_live = including_live(read, app.streaming.streaming_cache_read_tokens);
+    let write_including_live = including_live(write, app.streaming.streaming_cache_creation_tokens);
+    let live_prompt = if live_cache_telemetry {
+        app.current_stream_context_tokens()
+    } else {
+        Some(0)
+    };
+    let prompt_including_live = effective_reported
+        .zip(live_prompt)
+        .and_then(|(prompt, live)| prompt.checked_add(live));
     let read_pct_including_live = format_pct(read_including_live, prompt_including_live);
     let write_pct_including_live = format_pct(write_including_live, prompt_including_live);
     let ttl = if crate::provider::anthropic::is_cache_ttl_1h() {
@@ -1273,110 +1149,41 @@ fn format_cache_stats(app: &App) -> String {
         app.provider.model()
     };
 
-    let local_persisted_usage = app
-        .session
-        .messages
-        .iter()
-        .filter_map(|message| message.token_usage.as_ref())
-        .fold(
-            (0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_usize),
-            |acc, usage| {
-                (
-                    acc.0.saturating_add(usage.input_tokens),
-                    acc.1.saturating_add(usage.output_tokens),
-                    acc.2.saturating_add(
-                        if usage.cache_read_input_tokens.is_some()
-                            || usage.cache_creation_input_tokens.is_some()
-                        {
-                            usage.input_tokens
-                        } else {
-                            0
-                        },
-                    ),
-                    acc.3
-                        .saturating_add(usage.cache_read_input_tokens.unwrap_or(0)),
-                    acc.4
-                        .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0)),
-                    acc.5.saturating_add(1),
-                )
-            },
-        );
-
-    let (
-        persisted_source,
-        persisted_messages_len,
-        persisted_messages_with_usage,
-        persisted_input_tokens,
-        persisted_output_tokens,
-        persisted_cache_reported_input_tokens,
-        persisted_cache_read_input_tokens,
-        persisted_cache_creation_input_tokens,
-    ) = if let Some(usage) = remote_usage {
-        (
-            "remote_history",
-            None,
-            usage.messages_with_token_usage,
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_reported_input_tokens,
-            usage.cache_read_input_tokens,
-            usage.cache_creation_input_tokens,
-        )
-    } else {
-        (
+    let (persisted_source, persisted_messages_len, persisted) = match remote_usage {
+        Some(usage) if app.is_remote => ("remote_history", None, usage),
+        _ => (
             "local_client_session",
             Some(app.session.messages.len()),
-            local_persisted_usage.5,
-            local_persisted_usage.0,
-            local_persisted_usage.1,
-            local_persisted_usage.2,
-            local_persisted_usage.3,
-            local_persisted_usage.4,
-        )
+            app.session.token_usage_totals(),
+        ),
     };
-
-    let remote_history_tokens = app
-        .remote_total_tokens
-        .or_else(|| remote_usage.map(|usage| (usage.input_tokens, usage.output_tokens)));
-    let (history_input_tokens, history_output_tokens, totals_source) = if app.is_remote {
-        if let Some((input, output)) = remote_history_tokens {
-            (
-                input.saturating_add(app.token_accounting.total_input_tokens),
-                output.saturating_add(app.token_accounting.total_output_tokens),
-                if app.token_accounting.total_input_tokens > 0
-                    || app.token_accounting.total_output_tokens > 0
-                {
-                    "remote_history+client_observed_api_calls"
-                } else {
-                    "remote_history"
-                },
-            )
-        } else {
-            (
-                app.token_accounting.total_input_tokens,
-                app.token_accounting.total_output_tokens,
-                "client_observed_api_calls",
-            )
-        }
+    let totals = app.checked_session_tokens();
+    let history_input_tokens = totals.map(|t| t.0);
+    let history_output_tokens = totals.map(|t| t.1);
+    let totals_source = if !app.is_remote {
+        "local_completed_turns"
+    } else if app.remote_total_tokens.is_none() && remote_usage.is_none() {
+        "client_observed_api_calls"
+    } else if app.token_accounting.total_input_tokens > 0
+        || app.token_accounting.total_output_tokens > 0
+    {
+        "remote_history+client_observed_api_calls"
     } else {
-        (
-            app.token_accounting.total_input_tokens,
-            app.token_accounting.total_output_tokens,
-            "local_completed_turns",
-        )
+        "remote_history"
     };
-    let live_unrecorded_input_tokens =
-        if app.streaming.streaming_input_tokens > 0 && !app.kv_cache.current_api_usage_recorded {
-            app.streaming.streaming_input_tokens
+    // Remote snapshots are already counted, as are settled inline calls.
+    let pending = !app.is_remote
+        && app.is_processing
+        && !app.cost.remote_call.closed
+        && !app.streaming.streaming_usage_call_reset_pending;
+    let with_preview = |total: Option<u64>, preview: Option<u64>| {
+        if pending {
+            total?.checked_add(preview?)
         } else {
-            0
-        };
-    let live_unrecorded_output_tokens =
-        if app.streaming.streaming_output_tokens > 0 && !app.kv_cache.current_api_usage_recorded {
-            app.streaming.streaming_output_tokens
-        } else {
-            0
-        };
+            total
+        }
+    };
+    let call = &app.cost.remote_call;
 
     let mut lines = Vec::new();
     lines.push("KV cache stats".to_string());
@@ -1442,19 +1249,22 @@ fn format_cache_stats(app: &App) -> String {
     lines.push(format!("- total_tokens_source: {}", totals_source));
     lines.push(format!(
         "- total_input_tokens: {}",
-        bold_count(history_input_tokens)
+        checked_count(history_input_tokens)
     ));
     lines.push(format!(
         "- total_output_tokens: {}",
-        bold_count(history_output_tokens)
+        checked_count(history_output_tokens)
     ));
     lines.push(format!(
         "- total_input_tokens_including_unrecorded_live: {}",
-        bold_count(history_input_tokens.saturating_add(live_unrecorded_input_tokens))
+        checked_count(with_preview(history_input_tokens, call.prompt_tokens))
     ));
     lines.push(format!(
         "- total_output_tokens_including_unrecorded_live: {}",
-        bold_count(history_output_tokens.saturating_add(live_unrecorded_output_tokens))
+        checked_count(with_preview(
+            history_output_tokens,
+            call.usage.output_tokens
+        ))
     ));
     lines.push(format!(
         "- client_observed_completed_input_tokens: {}",
@@ -1464,19 +1274,28 @@ fn format_cache_stats(app: &App) -> String {
         "- client_observed_completed_output_tokens: {}",
         bold_count(app.token_accounting.total_output_tokens)
     ));
-    lines.push(format!("- total_cost_usd: {:.6}", app.cost.total_cost));
+    lines.push(format!(
+        "- token_totals_partial: {}",
+        app.session_tokens_partial()
+    ));
+    let price = if app.cost.priced && app.cost.price_available() {
+        format!("{:.9} (API estimate)", app.cost.total_cost)
+    } else {
+        "unknown".to_string()
+    };
+    lines.push(format!("- total_cost_usd: {price}"));
     lines.push(format!(
         "- cached_prompt_price_per_1m: {}",
         app.cost
-            .cached_prompt_price
-            .map(|price| format!("{:.6}", price))
+            .cached_rates
+            .map(|price| format!("{:.6}", price.prompt_price))
             .unwrap_or_else(|| "None".to_string())
     ));
     lines.push(format!(
         "- cached_completion_price_per_1m: {}",
         app.cost
-            .cached_completion_price
-            .map(|price| format!("{:.6}", price))
+            .cached_rates
+            .map(|price| format!("{:.6}", price.completion_price))
             .unwrap_or_else(|| "None".to_string())
     ));
     lines.push(format!(
@@ -1507,12 +1326,15 @@ fn format_cache_stats(app: &App) -> String {
     lines.push(format!("- cache_totals_source: {}", cache_totals_source));
     lines.push(format!(
         "- total_cache_reported_input_tokens: {}",
-        bold_count(reported)
+        checked_count(reported)
     ));
-    lines.push(format!("- total_cache_read_tokens: {}", bold_count(read)));
+    lines.push(format!(
+        "- total_cache_read_tokens: {}",
+        checked_count(read)
+    ));
     lines.push(format!(
         "- total_cache_creation_tokens: {}",
-        bold_count(write)
+        checked_count(write)
     ));
     lines.push(format!(
         "- total_cache_optimal_input_tokens: {}",
@@ -1520,9 +1342,7 @@ fn format_cache_stats(app: &App) -> String {
     ));
     lines.push(format!(
         "- effective_prompt_tokens (input+read+creation for split providers): {}",
-        effective_reported
-            .map(bold_count)
-            .unwrap_or_else(|| "unknown (legacy history lacks per-request accounting)".to_string())
+        checked_count(effective_reported)
     ));
     lines.push(format!(
         "- cache_read_pct_of_effective_prompt: {}",
@@ -1540,15 +1360,15 @@ fn format_cache_stats(app: &App) -> String {
     ));
     lines.push(format!(
         "- total_cache_reported_input_tokens_including_unrecorded_live: {}",
-        bold_count(reported_including_live)
+        checked_count(reported_including_live)
     ));
     lines.push(format!(
         "- total_cache_read_tokens_including_unrecorded_live: {}",
-        bold_count(read_including_live)
+        checked_count(read_including_live)
     ));
     lines.push(format!(
         "- total_cache_creation_tokens_including_unrecorded_live: {}",
-        bold_count(write_including_live)
+        checked_count(write_including_live)
     ));
     lines.push(format!(
         "- cache_read_pct_of_effective_prompt_including_unrecorded_live: {}",
@@ -1589,11 +1409,11 @@ fn format_cache_stats(app: &App) -> String {
     lines.push("Current / live stream counters".to_string());
     lines.push(format!(
         "- streaming_input_tokens: {}",
-        bold_count(app.streaming.streaming_input_tokens)
+        checked_count(call.usage.input_tokens)
     ));
     lines.push(format!(
         "- streaming_output_tokens: {}",
-        bold_count(app.streaming.streaming_output_tokens)
+        checked_count(call.usage.output_tokens)
     ));
     lines.push(format!(
         "- streaming_total_output_tokens: {}",
@@ -1601,11 +1421,11 @@ fn format_cache_stats(app: &App) -> String {
     ));
     lines.push(format!(
         "- streaming_cache_read_tokens: {}",
-        opt_u64(app.streaming.streaming_cache_read_tokens)
+        opt_u64(call.usage.cache_read_input_tokens)
     ));
     lines.push(format!(
         "- streaming_cache_creation_tokens: {}",
-        opt_u64(app.streaming.streaming_cache_creation_tokens)
+        opt_u64(call.usage.cache_creation_input_tokens)
     ));
     lines.push(format!(
         "- current_api_usage_recorded: {}",
@@ -1705,27 +1525,27 @@ fn format_cache_stats(app: &App) -> String {
     ));
     lines.push(format!(
         "- messages_with_token_usage: {}",
-        persisted_messages_with_usage
+        persisted.messages_with_token_usage
     ));
     lines.push(format!(
         "- persisted_input_tokens: {}",
-        bold_count(persisted_input_tokens)
+        bold_count(persisted.input_tokens)
     ));
     lines.push(format!(
         "- persisted_output_tokens: {}",
-        bold_count(persisted_output_tokens)
+        bold_count(persisted.output_tokens)
     ));
     lines.push(format!(
         "- persisted_cache_reported_input_tokens: {}",
-        bold_count(persisted_cache_reported_input_tokens)
+        bold_count(persisted.cache_reported_input_tokens)
     ));
     lines.push(format!(
         "- persisted_cache_read_input_tokens: {}",
-        bold_count(persisted_cache_read_input_tokens)
+        bold_count(persisted.cache_read_input_tokens)
     ));
     lines.push(format!(
         "- persisted_cache_creation_input_tokens: {}",
-        bold_count(persisted_cache_creation_input_tokens)
+        bold_count(persisted.cache_creation_input_tokens)
     ));
     lines.push(String::new());
 
@@ -1747,109 +1567,9 @@ fn format_cache_stats(app: &App) -> String {
     lines.join("\n")
 }
 
-/// Build the `/skills` report: currently loaded skills (marking the active one)
-/// plus the curated list of jcode-endorsed skills (marking which are installed).
-fn build_skills_report(app: &App) -> String {
-    let mut out = String::new();
-
-    let active = app.active_skill().map(|s| s.to_string());
-
-    // Loaded skills. In remote mode we only have names; locally we have full
-    // skill metadata (description + path).
-    out.push_str("Loaded skills\n");
-    if app.is_remote && !app.remote_skills.is_empty() {
-        let mut names = app.remote_skills.clone();
-        names.sort();
-        for name in &names {
-            let marker = if active.as_deref() == Some(name.as_str()) {
-                " (active)"
-            } else {
-                ""
-            };
-            out.push_str(&format!("- /{}{}\n", name, marker));
-        }
-    } else {
-        let snapshot = app.current_skills_snapshot();
-        let mut skills = snapshot.list();
-        skills.sort_by(|a, b| a.name.cmp(&b.name));
-        if skills.is_empty() {
-            out.push_str(
-                "- none loaded\n  Add skills under ~/.jcode/skills/<name>/SKILL.md or ./.jcode/skills/<name>/SKILL.md\n",
-            );
-        } else {
-            for skill in skills {
-                let marker = if active.as_deref() == Some(skill.name.as_str()) {
-                    " (active)"
-                } else {
-                    ""
-                };
-                out.push_str(&format!("- /{}{}\n", skill.name, marker));
-                out.push_str(&format!("    {}\n", skill.description));
-                out.push_str(&format!("    path: {}\n", skill.path.display()));
-            }
-        }
-    }
-
-    // Endorsed skills, marking which are installed. Build the installed set in a
-    // remote-aware way (the inherent `available_skills()` ignores remote skills).
-    let installed: std::collections::HashSet<String> =
-        if app.is_remote && !app.remote_skills.is_empty() {
-            app.remote_skills.iter().cloned().collect()
-        } else {
-            app.current_skills_snapshot()
-                .list()
-                .iter()
-                .map(|s| s.name.clone())
-                .collect()
-        };
-    out.push_str("\nEndorsed skills (recommended by jcode)\n");
-    // Group by category, preserving first-seen category order.
-    let mut category_order: Vec<&str> = Vec::new();
-    for endorsed in crate::skill::endorsed_skills() {
-        if !category_order.contains(&endorsed.category) {
-            category_order.push(endorsed.category);
-        }
-    }
-    for category in category_order {
-        let installed_in_category = crate::skill::endorsed_skills()
-            .iter()
-            .filter(|e| e.category == category && installed.contains(e.name))
-            .count();
-        let total_in_category = crate::skill::endorsed_skills()
-            .iter()
-            .filter(|e| e.category == category)
-            .count();
-        out.push_str(&format!(
-            "\n  {} ({}/{} installed)\n",
-            category, installed_in_category, total_in_category
-        ));
-        for endorsed in crate::skill::endorsed_skills()
-            .iter()
-            .filter(|e| e.category == category)
-        {
-            let is_installed = installed.contains(endorsed.name);
-            let status = if is_installed {
-                "installed"
-            } else {
-                "not installed"
-            };
-            out.push_str(&format!("  - /{} [{}]\n", endorsed.name, status));
-            out.push_str(&format!("      {}\n", endorsed.description));
-            out.push_str(&format!("      source: {}\n", endorsed.source));
-            if !is_installed && let Some(install) = endorsed.install {
-                out.push_str(&format!("      install: {}\n", install));
-            }
-        }
-    }
-
-    out.push_str("\nActivate a skill by typing its slash command (e.g. /optimization).\n");
-    out.push_str("Manage skills with the skill_manage tool (list/load/read/reload).\n");
-    out.push_str(
-        "NVIDIA CUDA-X skills come from the official catalog at https://github.com/NVIDIA/skills.\n",
-    );
-
-    out.trim_end().to_string()
-}
+#[path = "state_ui_skills_report.rs"]
+mod skills_report;
+use skills_report::build_skills_report;
 
 pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
     if trimmed == "/skills" {
@@ -1861,6 +1581,54 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
             DisplayMessage::system(build_skills_report(app)).with_title("Skills"),
         );
         app.set_status_notice("Skills");
+        return true;
+    }
+
+    if trimmed == "/id" {
+        use crate::tui::TuiState;
+
+        let client_name = TuiState::session_display_name(app)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unnamed".to_string());
+        let session_id = TuiState::current_session_id(app)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        let server_name = if app.is_remote {
+            TuiState::server_display_name(app).unwrap_or_else(|| "connected server".to_string())
+        } else {
+            "local (in-process)".to_string()
+        };
+        let mode = if crate::tui::is_ssh_remote() {
+            "ssh-remote"
+        } else if app.is_remote {
+            "remote/shared-server"
+        } else {
+            "local/in-process"
+        };
+        let client_version = jcode_build_meta::version();
+
+        let mut clipboard_text = format!(
+            "client: {client_name}\nsession_id: {session_id}\nserver: {server_name}\nmode: {mode}\nclient_version: {client_version}"
+        );
+        if app.is_remote
+            && let Some(server_version) = app.remote_server_version.as_deref()
+        {
+            clipboard_text.push_str(&format!("\nserver_version: {server_version}"));
+        }
+
+        let copied = super::helpers::copy_to_clipboard(&clipboard_text);
+        let content = if copied {
+            format!("{clipboard_text}\n(copied to clipboard)")
+        } else {
+            clipboard_text
+        };
+
+        app.push_display_message(DisplayMessage::system(content).with_title("Identity"));
+        app.set_status_notice(if copied {
+            "Copied ID info to clipboard"
+        } else {
+            "Session ID info"
+        });
         return true;
     }
 
@@ -1996,10 +1764,12 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
             "Duration: {} ({} turns)\n",
             duration_str, turn_count
         ));
-        info.push_str(&format!(
-            "Tokens: ↑{} ↓{}\n",
-            app.token_accounting.total_input_tokens, app.token_accounting.total_output_tokens
-        ));
+        let (prompt, output) = app.observed_session_tokens();
+        if app.session_tokens_partial() {
+            info.push_str("Tokens: partial usage\n");
+        } else {
+            info.push_str(&format!("Tokens: ↑{prompt} ↓{output}\n"));
+        }
         info.push_str(&format!("Terminal: {}\n", terminal_size));
         info.push_str(&format!("CWD: {}\n", cwd));
         info.push_str(&format!(
@@ -2069,7 +1839,7 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
                     app.remote_reasoning_effort.clone(),
                     app.remote_service_tier.clone(),
                     app.remote_transport.clone(),
-                    app.remote_total_tokens,
+                    app.total_session_tokens(),
                 )
             } else {
                 (
@@ -2078,10 +1848,7 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
                     app.provider.reasoning_effort(),
                     app.provider.service_tier(),
                     app.provider.transport(),
-                    Some((
-                        app.token_accounting.total_input_tokens,
-                        app.token_accounting.total_output_tokens,
-                    )),
+                    app.total_session_tokens(),
                 )
             };
 

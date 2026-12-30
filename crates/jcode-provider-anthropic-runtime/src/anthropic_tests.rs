@@ -7,16 +7,22 @@ struct EnvVarGuard {
 
 impl EnvVarGuard {
     fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
-        let previous = std::env::var_os(key);
+        let previous = jcode_env::var_os(key);
         jcode_base::env::set_var(key, value);
         Self { key, previous }
     }
 
     fn set_if_missing(key: &'static str, value: &str) -> Option<Self> {
-        if std::env::var_os(key).is_some() {
+        if jcode_env::var_os(key).is_some() {
             return None;
         }
         Some(Self::set(key, value))
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let previous = jcode_env::var_os(key);
+        jcode_base::env::remove_var(key);
+        Self { key, previous }
     }
 }
 
@@ -28,94 +34,6 @@ impl Drop for EnvVarGuard {
             jcode_base::env::remove_var(self.key);
         }
     }
-}
-
-#[test]
-fn direct_api_url_supports_standard_and_profile_overrides() {
-    let _lock = jcode_base::storage::lock_test_env();
-    let _standard = EnvVarGuard::set("ANTHROPIC_BASE_URL", "https://proxy.example/v1/");
-    assert_eq!(direct_api_url(), "https://proxy.example/v1/messages");
-
-    let _profile = EnvVarGuard::set(
-        "JCODE_ANTHROPIC_API_BASE",
-        "https://gateway.example/anthropic/v1/messages",
-    );
-    assert_eq!(
-        direct_api_url(),
-        "https://gateway.example/anthropic/v1/messages"
-    );
-}
-
-#[test]
-fn configured_direct_headers_parse_and_reject_invalid_values() {
-    let _lock = jcode_base::storage::lock_test_env();
-    let _headers = EnvVarGuard::set(
-        "JCODE_ANTHROPIC_HEADERS",
-        r#"{"x-tenant":"alpha","x-route":"claude"}"#,
-    );
-    let parsed = configured_direct_headers().expect("valid custom headers");
-    assert_eq!(parsed.get("x-tenant").unwrap(), "alpha");
-    assert_eq!(parsed.get("x-route").unwrap(), "claude");
-
-    let _invalid = EnvVarGuard::set("JCODE_ANTHROPIC_HEADERS", r#"{"bad header":"x"}"#);
-    assert!(configured_direct_headers().is_err());
-}
-
-#[test]
-fn anthropic_auth_token_selects_bearer_without_affecting_explicit_profile_auth() {
-    let _lock = jcode_base::storage::lock_test_env();
-    let _token = EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", "gateway-token");
-    assert_eq!(direct_auth_mode(), "bearer");
-
-    let _explicit = EnvVarGuard::set("JCODE_ANTHROPIC_AUTH", "header");
-    assert_eq!(direct_auth_mode(), "header");
-}
-
-#[test]
-fn named_profile_runtime_captures_transport_and_credential_immutably() {
-    let _lock = jcode_base::storage::lock_test_env();
-    let _base = EnvVarGuard::set("JCODE_ANTHROPIC_API_BASE", "https://one.example/v1");
-    let _auth = EnvVarGuard::set("JCODE_ANTHROPIC_AUTH", "bearer");
-    let _key_name = EnvVarGuard::set("JCODE_ANTHROPIC_API_KEY_NAME", "PROFILE_ONE_KEY");
-    let _key = EnvVarGuard::set("PROFILE_ONE_KEY", "one-secret");
-    let provider = AnthropicProvider::new();
-
-    let _changed_base = EnvVarGuard::set("JCODE_ANTHROPIC_API_BASE", "https://two.example/v1");
-    let _changed_key = EnvVarGuard::set("PROFILE_ONE_KEY", "two-secret");
-    assert_eq!(
-        provider.direct_transport.api_url,
-        "https://one.example/v1/messages"
-    );
-    assert_eq!(provider.direct_transport.auth_mode, "bearer");
-    assert_eq!(
-        provider.profile_api_key.as_ref().unwrap().as_ref().unwrap(),
-        "one-secret"
-    );
-}
-
-#[test]
-fn named_anthropic_profile_accepts_its_configured_custom_model() {
-    let _lock = jcode_base::storage::lock_test_env();
-    let _home = tempfile::TempDir::new().expect("temp home");
-    let _home_guard = EnvVarGuard::set("JCODE_HOME", _home.path());
-    std::fs::write(
-        _home.path().join("config.toml"),
-        r#"
-        [providers.custom]
-        type = "anthropic-compatible"
-        base_url = "http://localhost:12345/v1"
-        default_model = "claude-private"
-        "#,
-    )
-    .expect("write config");
-    jcode_base::config::Config::invalidate_cache();
-    let _profile = EnvVarGuard::set("JCODE_NAMED_PROVIDER_PROFILE", "custom");
-    let models = active_anthropic_profile_models().expect("active profile models");
-    assert!(models.iter().any(|model| model == "claude-private"));
-    assert!(!models.iter().any(|model| model == "not-configured"));
-    drop(_profile);
-    drop(_home_guard);
-    jcode_base::config::Config::invalidate_cache();
 }
 
 async fn collect_live_smoke_stream(
@@ -243,6 +161,45 @@ fn message_start_warns_when_server_substitutes_a_different_model() {
 }
 
 #[test]
+fn resolved_model_uses_upstream_alias_target_and_deduplicates_metadata() {
+    let mut state = SseStreamState {
+        requested_model_base: "claude-alias".into(),
+        ..Default::default()
+    };
+    let event = SseEvent {
+        event_type: "message_start".into(),
+        data: serde_json::json!({"message": {"model": "claude-actual-20260101"}}).to_string(),
+    };
+    let events = process_sse_event(&event, &mut state, false);
+    assert!(events.iter().any(|event| matches!(event,
+        StreamEvent::ResolvedModel { model } if model == "claude-actual-20260101")));
+    assert!(
+        !process_sse_event(&event, &mut state, false)
+            .iter()
+            .any(|event| matches!(event, StreamEvent::ResolvedModel { .. }))
+    );
+}
+
+#[test]
+fn resolved_model_does_not_infer_missing_or_empty_metadata() {
+    for message in [serde_json::json!({}), serde_json::json!({"model": " "})] {
+        let mut state = SseStreamState {
+            requested_model_base: "claude-alias".into(),
+            ..Default::default()
+        };
+        let event = SseEvent {
+            event_type: "message_start".into(),
+            data: serde_json::json!({"message": message}).to_string(),
+        };
+        assert!(
+            !process_sse_event(&event, &mut state, false)
+                .iter()
+                .any(|event| matches!(event, StreamEvent::ResolvedModel { .. }))
+        );
+    }
+}
+
+#[test]
 fn test_anthropic_thinking_sse_events() {
     let mut state = SseStreamState::default();
     let start = SseEvent {
@@ -323,8 +280,8 @@ fn test_anthropic_signed_thinking_replayed_in_request_blocks() {
 #[ignore = "live smoke: requires ANTHROPIC_API_KEY, or set JCODE_LIVE_ANTHROPIC_ALLOW_OAUTH=1 to use Claude OAuth credentials"]
 async fn live_anthropic_reasoning_smoke() -> Result<()> {
     let _env_lock = jcode_base::storage::lock_test_env();
-    let using_api_key = std::env::var_os("ANTHROPIC_API_KEY").is_some();
-    let allow_oauth = std::env::var_os("JCODE_LIVE_ANTHROPIC_ALLOW_OAUTH").is_some();
+    let using_api_key = jcode_env::var_os("ANTHROPIC_API_KEY").is_some();
+    let allow_oauth = jcode_env::var_os("JCODE_LIVE_ANTHROPIC_ALLOW_OAUTH").is_some();
     if !using_api_key && !allow_oauth {
         eprintln!(
             "skipping live Anthropic smoke: set ANTHROPIC_API_KEY or JCODE_LIVE_ANTHROPIC_ALLOW_OAUTH=1"
@@ -333,17 +290,17 @@ async fn live_anthropic_reasoning_smoke() -> Result<()> {
     }
 
     let _max_tokens = EnvVarGuard::set_if_missing("JCODE_ANTHROPIC_MAX_TOKENS", "2048");
-    let model = std::env::var("JCODE_LIVE_ANTHROPIC_MODEL")
-        .or_else(|_| std::env::var("JCODE_ANTHROPIC_MODEL"))
+    let model = jcode_env::var("JCODE_LIVE_ANTHROPIC_MODEL")
+        .or_else(|_| jcode_env::var("JCODE_ANTHROPIC_MODEL"))
         .unwrap_or_else(|_| "claude-sonnet-4-6".to_string());
-    let effort = std::env::var("JCODE_LIVE_ANTHROPIC_REASONING_EFFORT")
+    let effort = jcode_env::var("JCODE_LIVE_ANTHROPIC_REASONING_EFFORT")
         .unwrap_or_else(|_| "low".to_string());
-    let prompt = std::env::var("JCODE_LIVE_ANTHROPIC_PROMPT")
+    let prompt = jcode_env::var("JCODE_LIVE_ANTHROPIC_PROMPT")
         .unwrap_or_else(|_| "Live smoke test: answer exactly OK.".to_string());
-    let system = std::env::var("JCODE_LIVE_ANTHROPIC_SYSTEM").unwrap_or_else(|_| {
+    let system = jcode_env::var("JCODE_LIVE_ANTHROPIC_SYSTEM").unwrap_or_else(|_| {
         "You are a live provider smoke test. Keep the answer tiny.".to_string()
     });
-    let require_thinking = std::env::var_os("JCODE_LIVE_ANTHROPIC_REQUIRE_THINKING").is_some();
+    let require_thinking = jcode_env::var_os("JCODE_LIVE_ANTHROPIC_REQUIRE_THINKING").is_some();
 
     let provider = AnthropicProvider::new();
     provider.set_model(&model)?;
@@ -361,7 +318,8 @@ async fn live_anthropic_reasoning_smoke() -> Result<()> {
         content: vec![ContentBlock::Text {
             text: prompt,
             cache_control: None,
-        }],
+        }]
+        .into(),
         timestamp: None,
         tool_duration_ms: None,
     }];
@@ -397,7 +355,8 @@ async fn test_dangling_tool_use_repair() {
             content: vec![ContentBlock::Text {
                 text: "Hello".to_string(),
                 cache_control: None,
-            }],
+            }]
+            .into(),
             timestamp: None,
             tool_duration_ms: None,
         },
@@ -420,7 +379,8 @@ async fn test_dangling_tool_use_repair() {
                     input: serde_json::json!({"file_path": "/tmp/test"}),
                     thought_signature: None,
                 },
-            ],
+            ]
+            .into(),
             timestamp: None,
             tool_duration_ms: None,
         },
@@ -469,9 +429,9 @@ async fn test_orphaned_tool_result_is_rewritten_as_text() {
     // repair answered it, then a late result for a tool_use that is not in the
     // transcript was persisted right after. Anthropic 400s on that orphan.
     let provider = AnthropicProvider::new();
-    let msg = |role, content| Message {
+    let msg = |role, content: Vec<ContentBlock>| Message {
         role,
-        content,
+        content: content.into(),
         timestamp: None,
         tool_duration_ms: None,
     };
@@ -565,9 +525,9 @@ async fn test_displaced_tool_result_still_answers_tool_use_in_place() {
     // rewrite turns the late result into text, so tool_x would otherwise be
     // left without a tool_result right after it (HTTP 400).
     let provider = AnthropicProvider::new();
-    let msg = |role, content| Message {
+    let msg = |role, content: Vec<ContentBlock>| Message {
         role,
-        content,
+        content: content.into(),
         timestamp: None,
         tool_duration_ms: None,
     };
@@ -634,7 +594,8 @@ async fn test_no_repair_when_tool_results_present() {
             content: vec![ContentBlock::Text {
                 text: "Hello".to_string(),
                 cache_control: None,
-            }],
+            }]
+            .into(),
             timestamp: None,
             tool_duration_ms: None,
         },
@@ -645,7 +606,8 @@ async fn test_no_repair_when_tool_results_present() {
                 name: "bash".to_string(),
                 input: serde_json::json!({"command": "ls"}),
                 thought_signature: None,
-            }],
+            }]
+            .into(),
             timestamp: None,
             tool_duration_ms: None,
         },
@@ -655,7 +617,8 @@ async fn test_no_repair_when_tool_results_present() {
                 tool_use_id: "tool_123".to_string(),
                 content: "file1.txt\nfile2.txt".to_string(),
                 is_error: Some(false),
-            }],
+            }]
+            .into(),
             timestamp: None,
             tool_duration_ms: None,
         },
@@ -707,7 +670,8 @@ async fn test_parallel_image_tool_results_stay_contiguous() {
                 ),
                 cache_control: None,
             },
-        ],
+        ]
+        .into(),
         timestamp: None,
         tool_duration_ms: None,
     };
@@ -734,7 +698,8 @@ async fn test_parallel_image_tool_results_stay_contiguous() {
                     input: serde_json::json!({"file_path": "c.png"}),
                     thought_signature: None,
                 },
-            ],
+            ]
+            .into(),
             timestamp: None,
             tool_duration_ms: None,
         },
@@ -1264,7 +1229,8 @@ async fn test_sanitize_tool_ids_with_dots() {
             content: vec![ContentBlock::Text {
                 text: "Hello".to_string(),
                 cache_control: None,
-            }],
+            }]
+            .into(),
             timestamp: None,
             tool_duration_ms: None,
         },
@@ -1275,7 +1241,8 @@ async fn test_sanitize_tool_ids_with_dots() {
                 name: "bash".to_string(),
                 input: serde_json::json!({"command": "ls"}),
                 thought_signature: None,
-            }],
+            }]
+            .into(),
             timestamp: None,
             tool_duration_ms: None,
         },
@@ -1285,7 +1252,8 @@ async fn test_sanitize_tool_ids_with_dots() {
                 tool_use_id: "chatcmpl-BF2xX.tool_call.0".to_string(),
                 content: "file1.txt".to_string(),
                 is_error: None,
-            }],
+            }]
+            .into(),
             timestamp: None,
             tool_duration_ms: None,
         },
@@ -1319,7 +1287,8 @@ async fn test_sanitize_dangling_tool_ids_with_dots() {
             content: vec![ContentBlock::Text {
                 text: "Hello".to_string(),
                 cache_control: None,
-            }],
+            }]
+            .into(),
             timestamp: None,
             tool_duration_ms: None,
         },
@@ -1330,7 +1299,8 @@ async fn test_sanitize_dangling_tool_ids_with_dots() {
                 name: "bash".to_string(),
                 input: serde_json::json!({"command": "crash"}),
                 thought_signature: None,
-            }],
+            }]
+            .into(),
             timestamp: None,
             tool_duration_ms: None,
         },
@@ -1362,7 +1332,7 @@ async fn test_sanitize_dangling_tool_ids_with_dots() {
 #[test]
 fn credential_mode_runtime_provider_identity_round_trips() {
     let _guard = jcode_base::storage::lock_test_env();
-    let previous = std::env::var_os("JCODE_RUNTIME_PROVIDER");
+    let previous = jcode_env::var_os("JCODE_RUNTIME_PROVIDER");
 
     jcode_base::env::set_var("JCODE_RUNTIME_PROVIDER", "claude");
     assert_eq!(
@@ -1384,116 +1354,8 @@ fn credential_mode_runtime_provider_identity_round_trips() {
     }
 }
 
-#[tokio::test]
-async fn auto_mode_falls_back_to_api_key_when_oauth_is_expired() {
-    let _guard = jcode_base::storage::lock_test_env();
-    let temp = tempfile::TempDir::new().unwrap();
-    let _home = EnvVarGuard::set("JCODE_HOME", temp.path());
-    let _api_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-anthropic-api-key");
-    let _runtime = EnvVarGuard::set("JCODE_RUNTIME_PROVIDER", "auto");
-
-    jcode_base::auth::claude::upsert_account(jcode_base::auth::claude::AnthropicAccount {
-        label: "claude-1".to_string(),
-        access: "expired-oauth-access".to_string(),
-        refresh: String::new(),
-        expires: 0,
-        email: None,
-        subscription_type: Some("max".to_string()),
-        scopes: vec!["user:inference".to_string()],
-    })
-    .unwrap();
-
-    let provider = AnthropicProvider::new();
-    assert_eq!(
-        provider.credential_mode_snapshot(),
-        AnthropicCredentialMode::Auto
-    );
-    assert_eq!(provider.active_resolved_credential(), None);
-
-    let (token, is_oauth) = provider.get_access_token().await.unwrap();
-    assert_eq!(token, "test-anthropic-api-key");
-    assert!(
-        !is_oauth,
-        "automatic fallback must use API-key request semantics"
-    );
-    assert_eq!(
-        provider.active_resolved_credential(),
-        Some(jcode_provider_core::ResolvedCredential::ApiKey),
-        "Auto must expose the actual API fallback rather than credential presence"
-    );
-    assert_eq!(provider.fork().active_resolved_credential(), None);
-    provider.invalidate_credentials().await;
-    assert_eq!(provider.active_resolved_credential(), None);
-}
-
-#[tokio::test]
-async fn explicit_oauth_mode_does_not_silently_fall_back_to_api_key() {
-    let _guard = jcode_base::storage::lock_test_env();
-    let temp = tempfile::TempDir::new().unwrap();
-    let _home = EnvVarGuard::set("JCODE_HOME", temp.path());
-    let _api_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-anthropic-api-key");
-    let _runtime = EnvVarGuard::set("JCODE_RUNTIME_PROVIDER", "claude");
-
-    jcode_base::auth::claude::upsert_account(jcode_base::auth::claude::AnthropicAccount {
-        label: "claude-1".to_string(),
-        access: "expired-oauth-access".to_string(),
-        refresh: String::new(),
-        expires: 0,
-        email: None,
-        subscription_type: Some("max".to_string()),
-        scopes: vec!["user:inference".to_string()],
-    })
-    .unwrap();
-
-    let provider = AnthropicProvider::new();
-    assert_eq!(
-        provider.credential_mode_snapshot(),
-        AnthropicCredentialMode::OAuth
-    );
-    assert_eq!(
-        provider.active_resolved_credential(),
-        Some(jcode_provider_core::ResolvedCredential::Oauth)
-    );
-
-    let error = provider.get_access_token().await.unwrap_err().to_string();
-    assert!(error.contains("expired"), "unexpected error: {error}");
-}
-
-#[tokio::test]
-async fn rejected_refresh_preserves_access_until_real_expiry() {
-    let _guard = jcode_base::storage::lock_test_env();
-    let temp = tempfile::TempDir::new().unwrap();
-    let _home = EnvVarGuard::set("JCODE_HOME", temp.path());
-    let _runtime = EnvVarGuard::set("JCODE_RUNTIME_PROVIDER", "claude");
-    let refresh = "test-permanently-rejected-refresh";
-    jcode_base::auth::refresh_state::record_permanent_rejection("claude", refresh, "invalid_grant")
-        .unwrap();
-    for expired in [false, true] {
-        jcode_base::auth::claude::upsert_account(jcode_base::auth::claude::AnthropicAccount {
-            label: "claude-otter".into(),
-            access: "test-live-access".into(),
-            refresh: refresh.into(),
-            expires: chrono::Utc::now().timestamp_millis()
-                + if expired { -60_000 } else { 120_000 },
-            email: None,
-            subscription_type: Some("max".into()),
-            scopes: vec!["user:inference".into()],
-        })
-        .unwrap();
-        let provider = AnthropicProvider::new();
-        let result = provider.get_oauth_access_token().await;
-        if expired {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("previously rejected")
-            );
-        } else {
-            assert_eq!(result.unwrap(), ("test-live-access".into(), true));
-        }
-    }
-}
+#[path = "anthropic_tests/credential_recovery_tests.rs"]
+mod credential_recovery_tests;
 
 #[test]
 fn test_anthropic_fable_5_sends_reasoning_fields() {
@@ -1577,13 +1439,12 @@ fn detects_anthropic_model_not_found_errors() {
     ));
 }
 
+// Keep offline recovery tests independent of any actual credential's cache.
+const OFFLINE_SCOPE: &str = "test::anthropic-offline";
+
 #[test]
 fn anthropic_fallback_prefers_best_available_and_skips_tried_and_retired() {
-    // The fallback logic reads the process-global model catalog; lock and
-    // reset it so fixture models hydrated by other tests cannot leak in.
-    let _guard = jcode_base::storage::lock_test_env();
-    jcode_base::provider::models::reset_model_catalog_services_for_tests();
-    let known = jcode_base::provider::known_anthropic_model_ids();
+    let known = jcode_base::provider::known_anthropic_model_ids_for_scope(OFFLINE_SCOPE);
     assert!(
         !known.is_empty(),
         "expected a non-empty Anthropic model catalog"
@@ -1593,7 +1454,8 @@ fn anthropic_fallback_prefers_best_available_and_skips_tried_and_retired() {
     // model, NOT merely the first catalog entry. The curated order ranks Opus
     // ahead of Haiku, so the chosen model must not be a Haiku/retired tier when
     // a stronger one exists.
-    let first = anthropic_fallback_model(&[], "").expect("a fallback should exist");
+    let first = anthropic_fallback_model(&[], "", OFFLINE_SCOPE).expect("a fallback should exist");
+    assert_eq!(first, DEFAULT_MODEL);
     let first_key = AnthropicProvider::normalized_model_key(&first);
     assert!(
         !first_key.contains("haiku"),
@@ -1606,12 +1468,12 @@ fn anthropic_fallback_prefers_best_available_and_skips_tried_and_retired() {
 
     // A retired model in `tried` must never be re-offered, and the result must
     // skip retired families entirely.
-    let next = anthropic_fallback_model(&["claude-mythos-1".to_string()], "")
+    let next = anthropic_fallback_model(&["claude-mythos-1".to_string()], "", OFFLINE_SCOPE)
         .expect("another fallback should exist");
     assert!(!anthropic_model_is_retired(&next));
 
     // Exhausting every viable known model yields None.
-    let exhausted = anthropic_fallback_model(&known, "");
+    let exhausted = anthropic_fallback_model(&known, "", OFFLINE_SCOPE);
     assert!(
         exhausted.is_none(),
         "no fallback should remain once all known models are tried, got {exhausted:?}"
@@ -1620,16 +1482,11 @@ fn anthropic_fallback_prefers_best_available_and_skips_tried_and_retired() {
 
 #[test]
 fn anthropic_fallback_honors_server_recommendation() {
-    // The recommendation matcher scores hints against the process-global model
-    // catalog; lock and reset it so fixture models hydrated by other tests
-    // (e.g. claude-opus-5-preview) cannot outrank the real catalog entries.
-    let _guard = jcode_base::storage::lock_test_env();
-    jcode_base::provider::models::reset_model_catalog_services_for_tests();
+    let recommendation = |error: &str| anthropic_recommended_model_from_error(error, OFFLINE_SCOPE);
     // The real 404 body recommends a specific replacement model. We must honor
     // it over the generic quality ranking.
     let body = "anthropic api error (404 not found): {\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"claude fable 5 is not available. please use opus 4.8. learn more: https://anthropic.com\"}}";
-    let recommended =
-        anthropic_recommended_model_from_error(body).expect("should parse a recommendation");
+    let recommended = recommendation(body).expect("should parse a recommendation");
     assert_eq!(
         AnthropicProvider::normalized_model_key(&recommended),
         "claude-opus-4-8",
@@ -1637,14 +1494,14 @@ fn anthropic_fallback_honors_server_recommendation() {
     );
 
     // The full fallback also returns the recommended model.
-    let fallback = anthropic_fallback_model(&["claude-mythos-1".to_string()], body)
+    let fallback = anthropic_fallback_model(&["claude-mythos-1".to_string()], body, OFFLINE_SCOPE)
         .expect("a fallback should exist");
     assert_eq!(
         AnthropicProvider::normalized_model_key(&fallback),
         "claude-opus-4-8"
     );
 
-    let opus_55 = anthropic_recommended_model_from_error("please use opus 5.5. learn more")
+    let opus_55 = recommendation("please use opus 5.5. learn more")
         .expect("decimal release recommendation should resolve");
     assert_eq!(
         AnthropicProvider::normalized_model_key(&opus_55),
@@ -1654,15 +1511,21 @@ fn anthropic_fallback_honors_server_recommendation() {
     // A recommendation pointing at a retired model is ignored (falls through to
     // quality ranking).
     let retired_rec = "model x not available. please use mythos 1.";
-    assert!(
-        anthropic_recommended_model_from_error(retired_rec).is_none()
-            || !anthropic_model_is_retired(
-                &anthropic_recommended_model_from_error(retired_rec).unwrap()
-            )
-    );
+    assert!(recommendation(retired_rec).is_none_or(|model| !anthropic_model_is_retired(&model)));
 
     // No recommendation phrase -> None.
-    assert!(anthropic_recommended_model_from_error("429 too many requests").is_none());
+    assert!(recommendation("429 too many requests").is_none());
+}
+
+#[test]
+fn anthropic_quality_rank_promotes_discovered_opus_releases_numerically() {
+    let rank = anthropic_model_quality_rank;
+    assert!(rank("claude-opus-5-6") < rank("claude-opus-5-5"));
+    assert!(rank("claude-opus-5-9") < rank("claude-opus-5-6"));
+    assert!(rank("claude-opus-5-10-20270101") < rank("claude-opus-5-9"));
+    assert!(rank("claude-opus-5-10") < rank("claude-opus-6-mini"));
+    assert!(rank("claude-opus-5-10") < rank("gpt-99"));
+    assert!(rank("claude-unknown") < rank("claude-mythos-1"));
 }
 
 #[test]
@@ -1671,7 +1534,7 @@ fn anthropic_quality_rank_orders_opus_before_haiku_and_retired_last() {
     let sonnet = anthropic_model_quality_rank("claude-sonnet-4-6");
     let haiku = anthropic_model_quality_rank("claude-haiku-4-5");
     let retired = anthropic_model_quality_rank("claude-mythos-1");
-    // Fable 5 is live again and curated as the flagship, so it ranks first.
+    // Fable 5 is live again and still ranks ahead of Opus 4.8.
     let fable = anthropic_model_quality_rank("claude-fable-5");
     assert!(
         fable <= opus,
@@ -1699,15 +1562,14 @@ fn anthropic_quality_rank_orders_opus_before_haiku_and_retired_last() {
 
 #[test]
 fn fable_quota_fallback_selects_the_best_available_opus() {
-    let fallback = AnthropicProvider::best_available_opus_model("claude-fable-5")
+    let fallback = AnthropicProvider::best_available_opus_model("claude-fable-5", OFFLINE_SCOPE)
         .expect("the curated Anthropic catalog should contain an Opus fallback");
     assert!(
         fallback.contains("claude-opus"),
         "unexpected fallback: {fallback}"
     );
 
-    let candidates = jcode_base::provider::cached_anthropic_model_ids()
-        .unwrap_or_else(jcode_base::provider::known_anthropic_model_ids);
+    let candidates = jcode_base::provider::known_anthropic_model_ids_for_scope(OFFLINE_SCOPE);
     let best_rank = candidates
         .iter()
         .filter(|model| model.to_ascii_lowercase().contains("claude-opus"))
@@ -1728,14 +1590,16 @@ fn model_scoped_usage_routes_only_exhausted_fable_to_opus() {
         }],
         ..Default::default()
     };
-    let fallback = AnthropicProvider::fallback_for_model_scoped_usage("claude-fable-5", &usage)
-        .expect("exhausted Fable should route to Opus");
+    let fallback =
+        AnthropicProvider::fallback_for_model_scoped_usage("claude-fable-5", &usage, OFFLINE_SCOPE)
+            .expect("exhausted Fable should route to Opus");
     assert!(
         fallback.contains("claude-opus"),
         "unexpected fallback: {fallback}"
     );
     assert!(
-        AnthropicProvider::fallback_for_model_scoped_usage("claude-opus-5", &usage).is_none(),
+        AnthropicProvider::fallback_for_model_scoped_usage("claude-opus-5", &usage, OFFLINE_SCOPE)
+            .is_none(),
         "an exhausted Fable scope must not reroute an explicitly selected Opus"
     );
 
@@ -1748,7 +1612,12 @@ fn model_scoped_usage_routes_only_exhausted_fable_to_opus() {
         ..Default::default()
     };
     assert!(
-        AnthropicProvider::fallback_for_model_scoped_usage("claude-fable-5", &available).is_none(),
+        AnthropicProvider::fallback_for_model_scoped_usage(
+            "claude-fable-5",
+            &available,
+            OFFLINE_SCOPE
+        )
+        .is_none(),
         "Fable must remain selected while its scoped quota is available"
     );
 }
@@ -1952,8 +1821,8 @@ fn configured_swarm_root_effort_controls_adaptive_and_manual_thinking() {
 fn configured_swarm_root_effort_reads_real_config() {
     // Run this single test in a child process so changing config cannot race
     // other provider tests or reuse an already-initialized global config cache.
-    if std::env::var_os("JCODE_TEST_SWARM_ROOT_CHILD").is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+    if jcode_env::var_os("JCODE_TEST_SWARM_ROOT_CHILD").is_none() {
+        let output = jcode_env::command(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 std::thread::current().name().unwrap(),
@@ -2002,9 +1871,9 @@ fn configured_swarm_root_effort_reads_real_config() {
 }
 
 #[test]
-fn opus_55_request_json_supports_api_and_oauth_without_forced_tools() {
+fn always_on_thinking_request_json_supports_api_and_oauth_without_forced_tools() {
     let provider = AnthropicProvider::new();
-    for model in ["claude-opus-5-5", "claude-fable-5-1"] {
+    for model in ["claude-opus-5-5", "claude-opus-5-6", "claude-fable-5-1"] {
         for is_oauth in [false, true] {
             for show_thinking in [false, true] {
                 for effort in [None, Some("none"), Some("low"), Some("xhigh"), Some("max")] {
@@ -2070,3 +1939,6 @@ fn opus_55_empty_signed_thinking_is_replayed_unchanged() {
         );
     }
 }
+
+#[path = "anthropic_tests_additional_tests.rs"]
+mod additional_direct_api_url_supports_standard_and_profile_overrides;

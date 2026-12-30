@@ -660,8 +660,8 @@ fn test_swarm_plan_event_pushes_inline_plan_graph_message() {
         .find(|m| m.title.as_deref() == Some("Plan graph · v4"))
         .expect("trailing graph message should carry the new version");
     assert!(
-        latest.content.contains(":::done"),
-        "updated status should recolor the node"
+        latest.content.contains("done: write a haiku"),
+        "updated status should appear in the node label"
     );
 }
 
@@ -1685,6 +1685,7 @@ fn test_local_session_picker_switch_is_never_consumed_and_keeps_plan_graph_state
                     session_id: "session_target_456".to_string(),
                 },
                 external_path: None,
+                user_intention: None,
                 todo_statuses: Vec::new(),
             },
         ]),

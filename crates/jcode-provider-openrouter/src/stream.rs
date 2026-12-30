@@ -57,6 +57,9 @@ pub struct OpenRouterStream {
     tool_call_accumulators: std::collections::BTreeMap<u64, ToolCallAccumulator>,
     /// Track if we've emitted the provider info (only emit once)
     provider_emitted: bool,
+    /// Last actual upstream model, scoped to this stream attempt, not the requested alias.
+    resolved_model: Option<String>,
+    service_tier: Option<String>,
     model: String,
     provider_pin: Arc<Mutex<Option<ProviderPin>>>,
     reasoning_buffer: String,
@@ -89,6 +92,8 @@ impl OpenRouterStream {
             pending: VecDeque::new(),
             tool_call_accumulators: std::collections::BTreeMap::new(),
             provider_emitted: false,
+            resolved_model: None,
+            service_tier: None,
             model,
             provider_pin,
             reasoning_buffer: String::new(),
@@ -362,6 +367,33 @@ impl OpenRouterStream {
                 }
             };
 
+            // Capture the model returned by the upstream, including metadata-only
+            // chunks. Never substitute the requested ID, which may be an alias.
+            if let Some(model) = parsed
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|model| !model.trim().is_empty())
+                && self.resolved_model.as_deref() != Some(model)
+            {
+                self.resolved_model = Some(model.to_owned());
+                self.pending.push_back(StreamEvent::ResolvedModel {
+                    model: model.to_owned(),
+                });
+            }
+
+            if let Some(tier) = parsed
+                .get("service_tier")
+                .and_then(Value::as_str)
+                .filter(|tier| !tier.trim().is_empty() && *tier != "auto")
+                && self.service_tier.as_deref() != Some(tier)
+            {
+                self.service_tier = Some(tier.to_owned());
+                self.pending.push_back(StreamEvent::ServiceTier {
+                    tier: tier.to_owned(),
+                    requested: None,
+                });
+            }
+
             // Extract upstream provider info (only emit once)
             // OpenRouter returns "provider" field indicating which provider handled the request
             if !self.provider_emitted
@@ -375,12 +407,13 @@ impl OpenRouterStream {
             }
 
             // Check for error
-            if let Some(error) = parsed.get("error") {
-                let message = error
-                    .get("message")
-                    .and_then(|v| v.as_str())
+            if let Some(error) = parsed.get("error").filter(|value| !value.is_null()) {
+                let message = jcode_tool_types::recovery::error_envelope_stop(&parsed)
+                    .map(|stop| stop.marker())
+                    .or_else(|| error["message"].as_str())
+                    .or_else(|| error.as_str())
                     .unwrap_or("OpenRouter error")
-                    .to_string();
+                    .to_owned();
                 return Some(StreamEvent::Error {
                     message,
                     retry_after_secs: None,
@@ -500,10 +533,17 @@ impl OpenRouterStream {
                             .and_then(|t| t.as_u64())
                     });
 
-                // Cache creation tokens (Anthropic-style, passed through for some providers)
+                // These are aliases, not independent writes. OpenRouter's
+                // prompt total includes the nested cache write subset.
                 let cache_creation_input_tokens = usage
                     .get("cache_creation_input_tokens")
-                    .and_then(|t| t.as_u64());
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        usage
+                            .pointer("/prompt_tokens_details/cache_write_tokens")
+                            .and_then(Value::as_u64)
+                    })
+                    .or_else(|| usage.get("cache_write_tokens").and_then(Value::as_u64));
 
                 // Refresh cache pin when we see cache activity
                 if (cache_read_input_tokens.is_some() || cache_creation_input_tokens.is_some())

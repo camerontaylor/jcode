@@ -38,6 +38,13 @@ pub mod openai {
     pub const SCOPES: &str =
         "openid profile email offline_access api.connectors.read api.connectors.invoke";
 
+    /// Device-code login (the `codex login --device-auth` flow). Works on
+    /// machines without a browser or a reachable localhost callback, such as
+    /// a cloud VM driven from a phone.
+    pub const AUTH_BASE: &str = "https://auth.openai.com";
+    pub const DEVICE_VERIFICATION_URL: &str = "https://auth.openai.com/codex/device";
+    pub const DEVICE_REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
+
     pub fn redirect_uri(port: u16) -> String {
         format!("http://localhost:{}{}", port, CALLBACK_PATH)
     }
@@ -86,10 +93,9 @@ fn ensure_claude_inference_scope(scopes: &[String], action: &str) -> Result<()> 
         return Ok(());
     }
 
+    // Scope strings are provider input, not safe error text for the refresh recorder.
     anyhow::bail!(
-        "Claude OAuth {} returned a token without the required user:inference scope (scopes: {}). Re-run `jcode login --provider claude` so jcode opens the Claude.ai OAuth flow, or import/use a fresh Claude Code login.",
-        action,
-        scopes.join(" ")
+        "Claude OAuth {action} returned a token without the required user:inference scope. Re-run `jcode login --provider claude` so jcode opens the Claude.ai OAuth flow, or import/use a fresh Claude Code login."
     )
 }
 
@@ -140,7 +146,7 @@ pub use callback_io::{
 /// Perform OAuth login for Claude
 pub async fn login_claude(no_browser: bool) -> Result<OAuthTokens> {
     let (verifier, challenge) = generate_pkce();
-    if let Ok(code) = std::env::var("JCODE_CLAUDE_AUTH_CODE") {
+    if let Ok(code) = jcode_env::var("JCODE_CLAUDE_AUTH_CODE") {
         let trimmed = code.trim();
         if trimmed.is_empty() {
             anyhow::bail!("JCODE_CLAUDE_AUTH_CODE is set but empty");
@@ -445,175 +451,36 @@ pub async fn exchange_claude_code(
     exchange_claude_code_at_url(claude::TOKEN_URL, verifier, input, redirect_uri).await
 }
 
-pub fn openai_auth_url(redirect_uri: &str, challenge: &str, state: &str) -> String {
-    openai_auth_url_with_prompt(redirect_uri, challenge, state, None)
+#[path = "oauth/openai_login_helpers.rs"]
+mod openai_login_helpers;
+pub use openai_login_helpers::{
+    callback_listener_available, exchange_openai_callback_input, exchange_openai_code,
+    finish_openai_device_login, finish_openai_device_login_at, login_openai, openai_auth_url,
+    openai_auth_url_with_prompt, poll_openai_device_login_at, start_openai_device_login,
+    start_openai_device_login_at,
+};
+/// A started OpenAI device-code login. The user enters `user_code` at
+/// `verification_url`; `device_auth_id` stays with the caller for polling.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenAiDeviceCode {
+    pub device_auth_id: String,
+    pub user_code: String,
+    pub interval: u64,
+    pub verification_url: String,
+    /// Unix milliseconds. Defaults to 15 minutes when the server omits it.
+    pub expires_at_ms: i64,
 }
 
-pub fn openai_auth_url_with_prompt(
-    redirect_uri: &str,
-    challenge: &str,
-    state: &str,
-    prompt: Option<&str>,
-) -> String {
-    let prompt_param = prompt
-        .map(|p| format!("&prompt={}", urlencoding::encode(p)))
-        .unwrap_or_default();
-    format!(
-        "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&state={}&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=codex_cli_rs{}",
-        openai::AUTHORIZE_URL,
-        openai::CLIENT_ID,
-        urlencoding::encode(redirect_uri),
-        urlencoding::encode(openai::SCOPES),
-        challenge,
-        state,
-        prompt_param
-    )
+// Field order preserves the sorted keys of the legacy serde_json maps.
+#[derive(Serialize)]
+struct OpenAiDeviceStartRequest<'a> {
+    client_id: &'a str,
 }
 
-pub fn callback_listener_available(port: u16) -> bool {
-    std::net::TcpListener::bind(format!("127.0.0.1:{port}"))
-        .map(|listener| {
-            drop(listener);
-            true
-        })
-        .unwrap_or(false)
-}
-
-async fn exchange_openai_code_at_url(
-    token_url: &str,
-    code: &str,
-    verifier: &str,
-    redirect_uri: &str,
-) -> Result<OAuthTokens> {
-    let client = crate::provider::shared_http_client();
-    let resp = client
-        .post(token_url)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(format!(
-            "grant_type=authorization_code&client_id={}&code={}&code_verifier={}&redirect_uri={}",
-            openai::CLIENT_ID,
-            code,
-            verifier,
-            urlencoding::encode(redirect_uri)
-        ))
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        let text = resp.text().await?;
-        anyhow::bail!("Token exchange failed: {}", text);
-    }
-
-    #[derive(Deserialize)]
-    struct TokenResponse {
-        access_token: String,
-        refresh_token: String,
-        expires_in: i64,
-        id_token: Option<String>,
-    }
-
-    let tokens: TokenResponse = resp.json().await?;
-    let expires_at = chrono::Utc::now().timestamp_millis() + (tokens.expires_in * 1000);
-
-    Ok(OAuthTokens {
-        access_token: tokens.access_token,
-        refresh_token: tokens.refresh_token,
-        expires_at,
-        id_token: tokens.id_token,
-        scopes: Vec::new(),
-    })
-}
-
-pub async fn exchange_openai_code(
-    code: &str,
-    verifier: &str,
-    redirect_uri: &str,
-) -> Result<OAuthTokens> {
-    exchange_openai_code_at_url(openai::TOKEN_URL, code, verifier, redirect_uri).await
-}
-
-pub async fn exchange_openai_callback_input(
-    verifier: &str,
-    input: &str,
-    expected_state: &str,
-    redirect_uri: &str,
-) -> Result<OAuthTokens> {
-    let (code, callback_state) = parse_callback_input_with_state(input)?;
-    if callback_state != expected_state {
-        anyhow::bail!("OAuth state mismatch. Start login again and use the latest callback URL.");
-    }
-    exchange_openai_code(&code, verifier, redirect_uri).await
-}
-
-/// Perform OAuth login for OpenAI/Codex
-pub async fn login_openai(no_browser: bool) -> Result<OAuthTokens> {
-    let (verifier, challenge) = generate_pkce();
-    let state = generate_state();
-
-    let port = openai::DEFAULT_PORT;
-    let redirect_uri = openai::redirect_uri(port);
-    let auth_url = openai_auth_url_with_prompt(&redirect_uri, &challenge, &state, Some("login"));
-
-    eprintln!("\nOpen this URL in your browser:\n");
-    eprintln!("{}\n", auth_url);
-    if let Some(qr) = crate::auth::login_ui::qr_section(
-        &auth_url,
-        "Scan this QR on another device if this machine has no browser:",
-        "    ",
-        crate::auth::browser_suppressed(no_browser),
-    ) {
-        eprintln!("{qr}\n");
-    }
-
-    let callback_listener = bind_callback_listener(port).ok();
-    let browser_opened = if crate::auth::browser_suppressed(no_browser) {
-        false
-    } else {
-        crate::companion_client::open_url(&auth_url)
-    };
-
-    if browser_opened {
-        if let Some(listener) = callback_listener {
-            eprintln!(
-                "Waiting up to 300s for automatic callback on {}",
-                redirect_uri
-            );
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(300),
-                wait_for_callback_async_on_listener(listener, &state),
-            )
-            .await
-            {
-                Ok(Ok(code)) => return exchange_openai_code(&code, &verifier, &redirect_uri).await,
-                Ok(Err(err)) => {
-                    eprintln!("Automatic callback failed ({err}). Falling back to manual paste.");
-                }
-                Err(_) => {
-                    eprintln!("Timed out waiting for callback. Falling back to manual paste.");
-                }
-            }
-        } else {
-            eprintln!(
-                "Local callback port {} is unavailable. Finish login in any browser, then paste the full callback URL here.\n",
-                port
-            );
-        }
-    } else if !browser_opened {
-        eprintln!(
-            "Couldn't open a browser on this machine. Use the QR code above, then paste the full callback URL here.\n"
-        );
-    }
-
-    eprintln!("Paste the full callback URL (or query string) here:\n");
-    eprint!("> ");
-    std::io::stdout().flush()?;
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input)?;
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("No callback URL entered.");
-    }
-    exchange_openai_callback_input(&verifier, trimmed, &state, &redirect_uri).await
+#[derive(Serialize)]
+struct OpenAiDevicePollRequest<'a> {
+    device_auth_id: &'a str,
+    user_code: &'a str,
 }
 
 /// Save Claude tokens to jcode's credentials file (active account or first numbered account).
@@ -677,6 +544,9 @@ impl ClaudeProfileResponse {
             .organization
             .get("organization_type")
             .and_then(serde_json::Value::as_str)?
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
         {
             "claude_max" => Some(
                 match self
@@ -692,6 +562,10 @@ impl ClaudeProfileResponse {
             ),
             "claude_pro" => Some("pro".to_owned()),
             "claude_free" => Some("free".to_owned()),
+            "claude_team" | "team" => Some("team".to_owned()),
+            "claude_business" | "business" => Some("business".to_owned()),
+            "claude_enterprise" | "enterprise" => Some("enterprise".to_owned()),
+            "claude_edu" | "claude_education" | "edu" | "education" => Some("edu".to_owned()),
             _ => None,
         }
     }
@@ -867,14 +741,18 @@ struct ClaudeRefreshTokenResponse {
     scope: Option<String>,
 }
 
-fn claude_refresh_error_is_invalid_scope(err: &anyhow::Error) -> bool {
-    let text = format!("{err:#}").to_ascii_lowercase();
-    text.contains("invalid_scope")
-        || text.contains("requested scope is invalid")
-        || text.contains("scope is invalid")
+/// Only this OAuth error can authorize a second request without a scope.
+#[derive(Debug)]
+struct ClaudeInvalidScope;
+
+impl std::fmt::Display for ClaudeInvalidScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Claude token refresh failed: invalid_scope")
+    }
 }
 
 async fn send_claude_refresh_request(
+    token_url: &str,
     refresh_token: &str,
     scope: Option<&'static str>,
 ) -> Result<ClaudeRefreshTokenResponse> {
@@ -887,43 +765,65 @@ async fn send_claude_refresh_request(
 
     let client = crate::provider::shared_http_client();
     let resp = client
-        .post(claude::TOKEN_URL)
+        .post(token_url)
         .header("Content-Type", "application/json")
         .timeout(Duration::from_secs(CLAUDE_TOKEN_TIMEOUT_SECS))
         .json(&payload)
         .send()
-        .await?;
+        .await
+        .map_err(reqwest::Error::without_url)?;
 
-    if !resp.status().is_success() {
-        let text = resp.text().await?;
-        let scope_label = scope.unwrap_or("<omitted>");
-        anyhow::bail!(
-            "Token refresh failed with scope '{}': {}",
-            scope_label,
-            text
-        );
+    let status = resp.status();
+    let body = resp.bytes().await.map_err(reqwest::Error::without_url)?;
+    decode_claude_refresh_response(status, &body)
+}
+
+fn decode_claude_refresh_response(
+    status: reqwest::StatusCode,
+    body: &[u8],
+) -> Result<ClaudeRefreshTokenResponse> {
+    if !status.is_success() {
+        // The shared recorder classifies the error text. Only emit trusted labels,
+        // never a gateway response, quoted OAuth code, or echoed credential.
+        if let Some(code) =
+            jcode_provider_core::transport::oauth_refresh_rejection(status.as_u16(), body)
+        {
+            anyhow::bail!(
+                "Claude token refresh failed ({status}): {code}. Run `/login claude` to sign in again."
+            );
+        }
+        if matches!(status.as_u16(), 400 | 401 | 403)
+            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(body)
+            && (value["error"] == "invalid_scope" || value["error"]["code"] == "invalid_scope")
+        {
+            return Err(anyhow::Error::msg(ClaudeInvalidScope));
+        }
+        anyhow::bail!("Claude token refresh failed: {status}");
     }
 
-    Ok(resp.json().await?)
+    // Serde type errors can quote values from the credential response.
+    serde_json::from_slice(body)
+        .map_err(|_| anyhow::anyhow!("Claude token refresh returned malformed JSON"))
 }
 
 async fn refresh_claude_tokens_inner(
+    token_url: &str,
     refresh_token: &str,
     label: Option<&str>,
 ) -> Result<OAuthTokens> {
     let scoped_result =
-        send_claude_refresh_request(refresh_token, Some(claude::REFRESH_SCOPES)).await;
+        send_claude_refresh_request(token_url, refresh_token, Some(claude::REFRESH_SCOPES)).await;
     let tokens = match scoped_result {
         Ok(tokens) => tokens,
-        Err(err) if claude_refresh_error_is_invalid_scope(&err) => {
+        Err(err) if err.is::<ClaudeInvalidScope>() => {
             crate::logging::warn(
                 "Claude token refresh rejected Claude Code scopes; retrying without an explicit scope for legacy token compatibility",
             );
-            match send_claude_refresh_request(refresh_token, None).await {
+            match send_claude_refresh_request(token_url, refresh_token, None).await {
                 Ok(tokens) => tokens,
                 Err(fallback_err) => {
                     anyhow::bail!(
-                        "Claude token refresh fallback without scope failed: {fallback_err:#}; scoped refresh error: {err:#}"
+                        "Claude token refresh fallback without scope failed: {fallback_err}; scoped refresh error: {err}"
                     );
                 }
             }
@@ -961,8 +861,14 @@ pub async fn refresh_claude_tokens(refresh_token: &str) -> Result<OAuthTokens> {
 
 /// Stored Claude tokens for `label`, expressed as [`OAuthTokens`].
 fn stored_claude_tokens(label: &str) -> Option<OAuthTokens> {
-    let account = claude_auth::list_accounts()
-        .ok()?
+    let accounts = match claude_auth::list_accounts() {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            crate::logging::debug(&format!("Cannot reload stored Claude accounts: {error}"));
+            return None;
+        }
+    };
+    let account = accounts
         .into_iter()
         .find(|account| account.label == label)?;
     Some(OAuthTokens {
@@ -983,9 +889,17 @@ pub async fn refresh_claude_tokens_for_account(
     refresh_token: &str,
     label: &str,
 ) -> Result<OAuthTokens> {
+    refresh_claude_tokens_at(claude::TOKEN_URL, refresh_token, label).await
+}
+
+async fn refresh_claude_tokens_at(
+    token_url: &str,
+    refresh_token: &str,
+    label: &str,
+) -> Result<OAuthTokens> {
     let observed_refresh = refresh_token.to_string();
     let label = label.to_string();
-    let result = crate::auth::refresh_coordinator::single_flight(
+    crate::auth::refresh_coordinator::single_flight(
         format!("claude:{label}"),
         {
             let label = label.clone();
@@ -1013,16 +927,14 @@ pub async fn refresh_claude_tokens_for_account(
                 &token,
                 "Run `/login claude` to sign in again.",
             )?;
-            refresh_claude_tokens_inner(&token, Some(&label)).await
+            // Cache hits and guard failures are not exchanges. Record only the
+            // selected token, before the next waiter can acquire the lock.
+            let result = refresh_claude_tokens_inner(token_url, &token, Some(&label)).await;
+            crate::auth::refresh_state::record_refresh_outcome("claude", &token, &result);
+            result
         },
     )
-    .await;
-
-    // Shared recorder: permanent rejections become terminal, transient
-    // failures stay retryable. Same policy for every provider.
-    crate::auth::refresh_state::record_refresh_outcome("claude", refresh_token, &result);
-
-    result
+    .await
 }
 
 /// Save OpenAI tokens to auth file
@@ -1054,21 +966,26 @@ pub const OPENAI_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Refresh OpenAI/Codex OAuth tokens
 pub async fn refresh_openai_tokens(refresh_token: &str) -> Result<OAuthTokens> {
-    // External token (not stored in jcode auth) has no label: nothing on disk
-    // to coordinate against, refresh directly.
+    // Never bind an external login to an unrelated active account.
     refresh_openai_tokens_at(
         openai::TOKEN_URL,
         OPENAI_REFRESH_TIMEOUT,
         refresh_token,
-        crate::auth::codex::active_account_label(),
+        crate::auth::codex::label_for_refresh_token(refresh_token)?,
     )
     .await
 }
 
 /// Stored OpenAI tokens for `label`, expressed as [`OAuthTokens`].
 fn stored_openai_tokens(label: &str) -> Option<OAuthTokens> {
-    let account = crate::auth::codex::list_accounts()
-        .ok()?
+    let accounts = match crate::auth::codex::list_accounts() {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            crate::logging::debug(&format!("Cannot reload stored OpenAI accounts: {error}"));
+            return None;
+        }
+    };
+    let account = accounts
         .into_iter()
         .find(|account| account.label == label)?;
     Some(OAuthTokens {
@@ -1156,14 +1073,6 @@ async fn refresh_openai_tokens_at(
                     .map(|tokens| tokens.refresh_token)
                     .filter(|token| !token.is_empty())
                     .unwrap_or(observed_refresh);
-                // A long-lived daemon may still remember a rejected token after
-                // /cloud imported a rotated credential. Check the effective
-                // disk token, not the stale caller snapshot, after reloading.
-                crate::auth::refresh_state::ensure_refresh_allowed(
-                    "openai",
-                    &token,
-                    "Run `jcode login --provider openai` to mint a fresh token.",
-                )?;
                 refresh_openai_tokens_inner(&token_url, timeout, &token, Some(&label)).await
             },
         )
@@ -1223,10 +1132,12 @@ async fn request_openai_token_refresh(
     };
 
     if !status.is_success() {
-        anyhow::bail!(
-            "OpenAI token refresh failed: {}",
-            String::from_utf8_lossy(&body)
-        );
+        if let Some(code) =
+            jcode_provider_core::transport::oauth_refresh_rejection(status.as_u16(), &body)
+        {
+            anyhow::bail!("OpenAI token refresh failed: {code}. Sign in again with /login openai.");
+        }
+        anyhow::bail!("OpenAI token refresh failed: {status}");
     }
 
     #[derive(Deserialize)]
@@ -1237,9 +1148,9 @@ async fn request_openai_token_refresh(
         id_token: Option<String>,
     }
 
-    // serde_json errors report only a position, never the credential body.
+    // Type errors may quote a field from the credential body.
     let tokens: TokenResponse = serde_json::from_slice(&body)
-        .map_err(|err| anyhow::anyhow!("OpenAI token refresh returned malformed JSON: {err}"))?;
+        .map_err(|_| anyhow::anyhow!("OpenAI token refresh returned malformed JSON"))?;
     let expires_at = chrono::Utc::now().timestamp_millis() + (tokens.expires_in * 1000);
     Ok(OAuthTokens {
         access_token: tokens.access_token,
@@ -1256,6 +1167,8 @@ async fn refresh_openai_tokens_inner(
     refresh_token: &str,
     label: Option<&str>,
 ) -> Result<OAuthTokens> {
+    // Guard both external and saved logins, after resolving any newer disk token.
+    crate::auth::codex::ensure_refresh_allowed(refresh_token)?;
     let result: Result<OAuthTokens> = async {
         let oauth_tokens = request_openai_token_refresh(token_url, timeout, refresh_token).await?;
 
@@ -1430,47 +1343,87 @@ async fn exchange_code_at_url(
     })
 }
 
-/// Refresh tokens against a configurable URL.
-/// Used by tests with a mock server.
 #[cfg(test)]
-async fn refresh_tokens_at_url(token_url: &str, refresh_token: &str) -> Result<OAuthTokens> {
-    let payload = serde_json::json!({
-        "grant_type": "refresh_token",
-        "refresh_token": refresh_token,
-        "client_id": claude::CLIENT_ID,
-        "scope": claude::REFRESH_SCOPES,
-    });
+mod device_request_tests {
+    use super::{OpenAiDevicePollRequest, OpenAiDeviceStartRequest, openai};
 
-    let client = crate::provider::shared_http_client();
-    let resp = client
-        .post(token_url)
-        .header("Content-Type", "application/json")
-        .json(&payload)
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        let text = resp.text().await?;
-        anyhow::bail!("Token refresh failed: {}", text);
+    #[test]
+    fn device_request_serialization_matches_legacy_bytes() {
+        let start = OpenAiDeviceStartRequest {
+            client_id: openai::CLIENT_ID,
+        };
+        assert_eq!(
+            serde_json::to_vec(&start).unwrap(),
+            serde_json::to_vec(&serde_json::json!({"client_id": openai::CLIENT_ID})).unwrap()
+        );
+        for (device_auth_id, user_code) in [
+            ("", ""),
+            ("fake-device", "FAKE-CODE"),
+            ("quote\"\\\n\t", "雪\r\u{0000}"),
+        ] {
+            let poll = OpenAiDevicePollRequest {
+                device_auth_id,
+                user_code,
+            };
+            assert_eq!(
+                serde_json::to_vec(&poll).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "device_auth_id": device_auth_id,
+                    "user_code": user_code,
+                }))
+                .unwrap()
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&OpenAiDevicePollRequest {
+                device_auth_id: "",
+                user_code: "",
+            })
+            .unwrap(),
+            r#"{"device_auth_id":"","user_code":""}"#
+        );
     }
 
-    #[derive(Deserialize)]
-    struct TokenResponse {
-        access_token: String,
-        refresh_token: String,
-        expires_in: i64,
+    #[test]
+    fn device_request_bodies_outlive_borrowed_sources() {
+        let client = reqwest::Client::new();
+        let (start, poll) = {
+            let client_id = String::from("fake-client");
+            let device_auth_id = String::from("fake-device");
+            let user_code = String::from("FAKE-CODE");
+            let start = client
+                .post("http://127.0.0.1:1/api/accounts/deviceauth/usercode")
+                .json(&OpenAiDeviceStartRequest {
+                    client_id: &client_id,
+                })
+                .build()
+                .unwrap();
+            let poll = client
+                .post("http://127.0.0.1:1/api/accounts/deviceauth/token")
+                .json(&OpenAiDevicePollRequest {
+                    device_auth_id: &device_auth_id,
+                    user_code: &user_code,
+                })
+                .build()
+                .unwrap();
+            (start, poll)
+        };
+        // Building serializes synchronously. No source or payload survives here,
+        // and neither request is sent to a network endpoint.
+        for (request, expected) in [
+            (start, r#"{"client_id":"fake-client"}"#),
+            (
+                poll,
+                r#"{"device_auth_id":"fake-device","user_code":"FAKE-CODE"}"#,
+            ),
+        ] {
+            assert_eq!(request.headers()["content-type"], "application/json");
+            assert_eq!(
+                request.body().unwrap().as_bytes().unwrap(),
+                expected.as_bytes()
+            );
+        }
     }
-
-    let tokens: TokenResponse = resp.json().await?;
-    let expires_at = chrono::Utc::now().timestamp_millis() + (tokens.expires_in * 1000);
-
-    Ok(OAuthTokens {
-        access_token: tokens.access_token,
-        refresh_token: tokens.refresh_token,
-        expires_at,
-        id_token: None,
-        scopes: Vec::new(),
-    })
 }
 
 #[cfg(test)]

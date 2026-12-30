@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginProviderAuthKind {
     OAuth,
@@ -142,9 +143,16 @@ pub struct ResolvedOpenAiCompatibleProfile {
     pub requires_api_key: bool,
 }
 
+mod api_key_detect;
 mod catalog;
 mod muse;
 
+pub use api_key_detect::{
+    AMBIGUOUS_SK_CANDIDATES, ApiKeyDetection, chat_key_warning, detect_api_key_provider,
+    format_api_key_candidates, is_api_key_login_provider, is_auto_api_key_login_alias,
+    is_standalone_api_key, normalize_pasted_api_key, redact_key_tokens,
+    resolve_api_key_provider_input,
+};
 pub use catalog::*;
 use catalog::{LOGIN_PROVIDERS, OPENAI_COMPAT_PROFILES};
 pub use muse::{
@@ -269,7 +277,9 @@ pub fn normalize_api_base(raw: &str) -> Option<String> {
         }
     }
 
-    Some(trimmed.trim_end_matches('/').to_string())
+    // A slash after '?' or '#' belongs to the value, not the base path.
+    let (base, suffix) = trimmed.split_at(trimmed.find(['?', '#']).unwrap_or(trimmed.len()));
+    Some(format!("{}{suffix}", base.trim_end_matches('/')))
 }
 
 fn allows_insecure_http_host(host: &str) -> bool {
@@ -366,6 +376,18 @@ mod tests {
         assert_eq!(profile.api_base, "https://api.orcarouter.ai/v1");
         assert_eq!(profile.api_key_env, "ORCAROUTER_API_KEY");
         assert!(profile.requires_api_key);
+    }
+
+    #[test]
+    fn normalize_api_base_preserves_query_values_and_host_checks() {
+        assert_eq!(
+            normalize_api_base("https://example.com/proxy/v1/?prefix=a%2Fb/").as_deref(),
+            Some("https://example.com/proxy/v1?prefix=a%2Fb/")
+        );
+        assert_eq!(
+            normalize_api_base("http://example.com/v1?next=localhost/"),
+            None
+        );
     }
 
     #[test]

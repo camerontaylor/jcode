@@ -212,10 +212,9 @@ fn public_schema_uses_names_and_descriptions_not_storage_fields() {
         ["items"]["items"];
     let add_item = &schema["properties"]["add"]["items"];
     let update_item = &schema["properties"]["update"]["items"];
-    for item in [phase_item, add_item, update_item] {
+    for item in [phase_item, add_item] {
         let properties = item["properties"].as_object().unwrap();
         assert!(properties.contains_key("name"));
-        assert!(properties.contains_key("description"));
         for field in ["id", "content", "details"] {
             assert!(
                 !properties.contains_key(field),
@@ -230,6 +229,9 @@ fn public_schema_uses_names_and_descriptions_not_storage_fields() {
                 .any(|field| field == "name")
         );
     }
+    assert!(add_item["properties"]["description"].is_object());
+    assert_eq!(phase_item["additionalProperties"], true);
+    assert_eq!(phase_item["properties"].as_object().unwrap().len(), 4);
     assert!(update_item["properties"]["rename_to"].is_object());
 }
 
@@ -281,7 +283,7 @@ async fn named_tool_execution_persists_ids_but_returns_public_names() {
             }
         }
     }
-    let _restore = RestoreHome(std::env::var_os("JCODE_HOME"));
+    let _restore = RestoreHome(jcode_env::var_os("JCODE_HOME"));
     let dir = tempfile::TempDir::new().unwrap();
     crate::env::set_var("JCODE_HOME", dir.path());
     let context = || ToolContext {

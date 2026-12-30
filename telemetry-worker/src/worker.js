@@ -16,20 +16,38 @@ let cachedTodoSessionDetailColumns = null;
 // web-only fields live in the web_details table (see migration 0016): the
 // events table sits one column shy of D1's 100-column cap, so wide event
 // shapes go in detail tables per the session_details / turn_details pattern.
-// High-volume raw families that no headline dashboard reads. They live in a
-// second D1 database (binding DB_BULK) so the main database stays well below
-// D1's 10 GB per-database cap. Their rollups (daily_active_users,
-// country_daily) still go to the main DB. Without the binding everything stays
-// in DB, so a missing binding degrades to the old single-database behavior.
+// High-volume raw families that no headline dashboard reads. They live outside
+// the main database so each database stays under D1's 10 GB cap. Their rollups
+// (daily_active_users, country_daily) still go to the main DB. Without any
+// extra binding everything stays in DB.
 const BULK_EVENTS = ["session_concurrency", "todo_session", "prompt_submitted"];
-
-function bulkEnv(env, event) {
-  if (!env.DB_BULK || !BULK_EVENTS.includes(event)) return env;
-  return { ...env, DB: env.DB_BULK, DB_MAIN: env.DB };
-}
+// Main-database families that spill into the shards only once main itself is
+// past the soft limit, so usage reports and rollups always have room there.
+const MAIN_SPILL_EVENTS = ["turn_end", "session_start", "onboarding_step"];
+// Raw events are never deleted. DB_BULK is full and stays readable. New rows go
+// to the first shard below the soft limit. To add space: create a database with
+// the bulk schema, bind it in wrangler.toml and append its binding here.
+const BULK_SHARDS = ["DB_BULK_2", "DB_BULK_3", "DB_BULK_4", "DB_BULK_5"];
 
 function mainDb(env) {
   return env.DB_MAIN || env.DB;
+}
+
+function bulkBindings(env) {
+  return ["DB_BULK", ...BULK_SHARDS].filter((name) => env[name]);
+}
+
+// Databases to try for an event, best first. Later ones are used only when an
+// earlier one reports that it is full.
+function storesFor(env, event) {
+  const bound = BULK_SHARDS.filter((name) => env[name]);
+  const names = bound.length ? bound : bulkBindings(env);
+  const shards = names.map((name) => ({ ...env, DB: env[name], DB_MAIN: env.DB }));
+  const roomy = (store) => pressureFor(store).size < D1_SOFT_LIMIT_BYTES;
+  const ordered = [...shards.filter(roomy), ...shards.filter((store) => !roomy(store))];
+  if (BULK_EVENTS.includes(event)) return ordered.length ? ordered : [env];
+  if (!MAIN_SPILL_EVENTS.includes(event)) return [env];
+  return roomy(env) ? [env, ...ordered] : [...ordered, env];
 }
 
 const WEB_EVENTS = ["web_pageview", "web_cta_click", "web_vital", "web_error"];
@@ -91,36 +109,26 @@ const WEB_ALLOWED_ORIGINS = new Set([
 ]);
 
 // ---------------------------------------------------------------------------
-// Self-defense against the D1 size cap.
+// Staying under the D1 size cap without deleting anything.
 //
-// D1 hard-caps each database at 10 GB on the Workers Paid plan (500 MB on the
-// free plan). When the old free-plan cap was hit, every insert failed and
-// telemetry silently stopped being recorded (June 2026; ~3 days of events were
-// lost). SQLite files never shrink on DELETE - the
-// nightly prune frees pages *inside* the file and the day's inserts recycle
-// them - so the steady state is "file at high-water mark, internal free-page
-// pool cycling". Two triggers defend the pool:
-//
-// 1. Size growth: every D1 result carries `meta.size_after`. If the file
-//    grows past the soft limit (just above the high-water mark), the free
-//    pool is exhausted and real growth has resumed; run an emergency prune.
-// 2. Full-error: if an insert fails with a full/limit error, prune
-//    immediately. This bounds a June-style outage to minutes instead of days.
-//
-// Emergency prunes use halved retention windows and are rate-limited per
-// isolate.
+// D1 hard-caps each database at 10 GB on the Workers Paid plan. When a database
+// is full every insert fails (June 2026 on the free plan, and Dec 24-26 2026 on
+// jcode-telemetry-bulk, which kept only about one row in ten). Every D1 result
+// carries `meta.size_after`: once a database passes the soft limit, storesFor()
+// sends new rows to the next one. A full error also moves on to the next one.
 // ---------------------------------------------------------------------------
-// Paid D1 storage beyond the included 5 GB is billed pay-as-you-go
-// (~$0.75/GB-month), so the guardrail sits at 8 GB: well below D1's 10 GB
-// per-database hard cap, leaving 2 GB of headroom for an emergency prune to
-// catch up before inserts would start failing.
+// The 2 GB between the limits covers isolates that have not yet seen a size.
 const D1_SOFT_LIMIT_BYTES = 8_000_000_000;
-const EMERGENCY_PRUNE_COOLDOWN_MS = 10 * 60 * 1000;
+const D1_HARD_LIMIT_BYTES = 10_000_000_000;
 // Best-effort per-isolate state (resets on isolate recycle, which is fine:
 // the next request re-observes the size from its own insert result).
-let lastObservedDbSizeBytes = 0;
-let lastEmergencyPruneAtMs = 0;
-let lastObservedBulkDbSizeBytes = 0;
+const dbPressure = new WeakMap();
+function pressureFor(env) {
+  if (!dbPressure.has(env.DB)) {
+    dbPressure.set(env.DB, { size: 0 });
+  }
+  return dbPressure.get(env.DB);
+}
 
 // ---------------------------------------------------------------------------
 // Workers Analytics Engine firehose.
@@ -345,7 +353,8 @@ function writeConcurrencyFirehose(env, body) {
 // AE is a sampled forensic backup, not a durable ACK or additive rollup.
 export const FIREHOSE_USAGE_SCHEMA = {
   blobs: ["event", "event_id", "session_id", "id", "version", "os", "arch",
-    "source", "provider", "model", "build_channel", "occurred_at", "country"],
+    "source", "provider", "model", "build_channel", "occurred_at", "country",
+    "requested_model", "resolved_model"],
   doubles: ["input_tokens", "output_tokens", "cache_read_input_tokens",
     "cache_creation_input_tokens", "total_tokens", "responses", "is_ci", "usage_contract_version"],
 };
@@ -519,11 +528,10 @@ export default {
     if (request.method === "GET" && url.pathname === "/v1/health") {
       try {
         const probe = await env.DB.prepare("SELECT 1").run();
-        observeDbSize(probe);
-        if (env.DB_BULK) {
-          const bulkProbe = await env.DB_BULK.prepare("SELECT 1").run();
-          lastObservedBulkDbSizeBytes = bulkProbe?.meta?.size_after || lastObservedBulkDbSizeBytes;
-        }
+        observeDbSize(probe, env);
+        await Promise.all(bulkBindings(env).map(async (name) => {
+          observeDbSize(await env[name].prepare("SELECT 1").run(), { DB: env[name] });
+        }));
       } catch (err) {
         return jsonResponse(
           { ok: false, error: "d1 probe failed", detail: String(err?.message || err) },
@@ -533,11 +541,21 @@ export default {
       }
       return jsonResponse({
         ok: true,
-        db_size_bytes: lastObservedDbSizeBytes,
+        db_size_bytes: pressureFor(env).size,
         db_soft_limit_bytes: D1_SOFT_LIMIT_BYTES,
-        over_soft_limit: lastObservedDbSizeBytes >= D1_SOFT_LIMIT_BYTES,
-        bulk_db_size_bytes: env.DB_BULK ? lastObservedBulkDbSizeBytes : null,
-        last_emergency_prune_at_ms: lastEmergencyPruneAtMs || null,
+        db_hard_limit_bytes: D1_HARD_LIMIT_BYTES,
+        over_soft_limit: pressureFor(env).size >= D1_SOFT_LIMIT_BYTES,
+        bulk_db_size_bytes: env.DB_BULK ? pressureFor({ DB: env.DB_BULK }).size : null,
+        bulk_db_soft_limit_bytes: env.DB_BULK ? D1_SOFT_LIMIT_BYTES : null,
+        bulk_db_hard_limit_bytes: env.DB_BULK ? D1_HARD_LIMIT_BYTES : null,
+        bulk_over_soft_limit: env.DB_BULK ? pressureFor({ DB: env.DB_BULK }).size >= D1_SOFT_LIMIT_BYTES : null,
+        // Room left for new raw events before another database is needed.
+        shards: bulkBindings(env).map((name) => ({
+          binding: name, size_bytes: pressureFor({ DB: env[name] }).size,
+          accepts_new_rows: storesFor(env, BULK_EVENTS[0])[0].DB === env[name],
+        })),
+        bulk_free_bytes: BULK_SHARDS.filter((name) => env[name]).reduce((sum, name) =>
+          sum + Math.max(0, D1_SOFT_LIMIT_BYTES - pressureFor({ DB: env[name] }).size), 0),
       }, 200, cors);
     }
 
@@ -642,31 +660,26 @@ export default {
 
     let durableOk = true;
     let concurrencyDurable = null;
-    try {
-      const storeEnv = bulkEnv(env, body.event);
-      await insertEvent(storeEnv, body);
-      if (CONCURRENCY_EVENTS.includes(body.event)) {
-        concurrencyDurable = await insertConcurrencyDetails(storeEnv, body);
-      }
-    } catch (err) {
-      durableOk = false;
-      console.error(
-        `d1 insert failed for ${body.event} (db_size=${lastObservedDbSizeBytes})`,
-        err?.message || err,
-      );
-      // A full/limit failure means the internal free-page pool is exhausted
-      // (June 2026 failure mode). Prune NOW so telemetry recovers within
-      // minutes instead of staying dead until someone notices.
-      if (isDbFullError(err) && ctx && typeof ctx.waitUntil === "function") {
-        const now = Date.now();
-        if (now - lastEmergencyPruneAtMs >= EMERGENCY_PRUNE_COOLDOWN_MS) {
-          lastEmergencyPruneAtMs = now;
-          ctx.waitUntil(emergencyPrune(env));
+    const stores = storesFor(env, body.event);
+    for (const [index, storeEnv] of stores.entries()) {
+      try {
+        durableOk = true;
+        await insertEvent(storeEnv, body);
+        if (CONCURRENCY_EVENTS.includes(body.event)) {
+          concurrencyDurable = await insertConcurrencyDetails(storeEnv, body);
         }
+        break;
+      } catch (err) {
+        durableOk = false;
+        console.error(
+          `d1 insert failed for ${body.event} (db_size=${pressureFor(storeEnv).size}, store ${index + 1}/${stores.length})`,
+          err?.message || err,
+        );
+        if (!isDbFullError(err)) break;
+        // Remember that this one is full, then try the next database.
+        pressureFor(storeEnv).size = D1_HARD_LIMIT_BYTES;
       }
     }
-
-    maybeScheduleEmergencyPrune(env, ctx);
 
     if (body.event === "session_concurrency" && !concurrencyDurable && !firehoseOk) {
       // The parent row alone does not contain the metric. Preserve it but ask
@@ -686,62 +699,61 @@ export default {
     }, 200, cors);
   },
 
-  // Nightly retention pruning bounds durable raw-history growth and keeps the
-  // database inside its paid-plan storage budget. Aggregate signal is preserved
-  // in the daily_active_users rollup and in long-retention lifecycle events.
+  // Raw telemetry events are never deleted here. Scheduled work covers usage
+  // receipts (duplicate-detection keys whose totals are already rolled up),
+  // private account expiry, attribution unlinking, rollup repair and pricing.
   async scheduled(event, env, ctx) {
+    // Never fan a receipt tick out to pricing, attribution or the shards.
+    if (event.cron === "*/5 * * * *") {
+      ctx.waitUntil(pruneUsageReceipts(env.DB, event.scheduledTime));
+      return;
+    }
     ctx.waitUntil(
       (async () => {
-        // Private account data is not covered by ordinary event retention.
-        // Run first so later maintenance failures cannot skip its 90-day expiry.
-        try {
-          for (let batch = 0; batch < 12; batch++) {
-            const result = await env.DB.prepare(`DELETE FROM oauth_accounts WHERE rowid IN (
-              SELECT rowid FROM oauth_accounts WHERE created_at < datetime('now', '-90 days') LIMIT 10000
-            )`).run();
-            if ((result.meta?.changes || 0) < 10000) break;
+        if (event.cron === "17 4 * * *") {
+          // Private account data is not covered by ordinary event retention.
+          // Run first so later maintenance failures cannot skip its 90-day expiry.
+          try {
+            for (let batch = 0; batch < 12; batch++) {
+              const result = await env.DB.prepare(`DELETE FROM oauth_accounts WHERE rowid IN (
+                SELECT rowid FROM oauth_accounts WHERE created_at < datetime('now', '-90 days') LIMIT 10000
+              )`).run();
+              if ((result.meta?.changes || 0) < 10000) break;
+            }
+          } catch {
+            console.warn("private OAuth account retention failed");
           }
-        } catch {
-          console.warn("private OAuth account retention failed");
+          // Price recently seen labels so new models are not silently valued at $0.
+          await syncModelPricesWithRetry(env);
+          await repairDailyActivityYesterday(env);
         }
-        try {
-          for (let batch = 0; batch < 100; batch++) {
-            const result = await env.DB.prepare(`DELETE FROM usage_report_ledger WHERE receipt_key IN (
-              SELECT receipt_key FROM usage_report_ledger WHERE created_at < unixepoch('now', '-8 days') LIMIT 10000
-            )`).run();
-            if ((result.meta?.changes || 0) < 10000) break;
-          }
-        } catch (err) {
-          console.warn("usage ledger retention failed", err?.message || err);
-        }
-        await repairDailyActivityYesterday(env);
-        // Price any model label first seen recently, so new models (e.g.
-        // claude-opus-5-5) are not silently valued at $0 in spend dashboards.
-        try {
-          await syncModelPrices(env);
-        } catch (err) {
-          console.warn("model price sync failed", err?.message || err);
-        }
-        await pruneOldEvents(env);
-        if (env.DB_BULK) {
-          await pruneOldEvents({ ...env, DB: env.DB_BULK, DB_MAIN: env.DB });
-        }
-        // If the normal prune did not free enough headroom, escalate with the
-        // emergency (halved) retention windows instead of waiting for inserts
-        // to start failing mid-day.
-        try {
-          const probe = await env.DB.prepare("SELECT 1").run();
-          observeDbSize(probe);
-        } catch {
-          // ignore: size stays at last observation
-        }
-        if (lastObservedDbSizeBytes >= D1_SOFT_LIMIT_BYTES) {
-          await emergencyPrune(env);
-        }
+        await redactOldAttribution(env);
       })(),
     );
   },
 };
+
+function isD1Overload(err) {
+  const message = [err?.message, err?.cause?.message].filter(Boolean).join(" ");
+  return Number(err?.code) === 7429 || Number(err?.cause?.code) === 7429
+    || /\b7429\b|\bD1(?: DB| database)? is overloaded\b/i.test(message);
+}
+
+// One retry after D1's ten-second overload window, so a busy database at 04:17
+// does not cost a whole day of pricing. The upserts are idempotent. Never
+// throws: later nightly maintenance must still run.
+export async function syncModelPricesWithRetry(env, { cooldownMs = 11000, ...options } = {}) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await syncModelPrices(env, options);
+    } catch (err) {
+      console.warn("model price sync failed", err?.message || err);
+      if (attempt > 0 || !isD1Overload(err)) return null;
+      await new Promise((resolve) => setTimeout(resolve, cooldownMs));
+    }
+  }
+  return null;
+}
 
 async function repairDailyActivityYesterday(env) {
   try {
@@ -924,202 +936,91 @@ function redactSecretsInValue(value) {
   }
 }
 
-function observeDbSize(result) {
+function observeDbSize(result, env) {
+  const pressure = pressureFor(env);
   const size = result?.meta?.size_after;
-  if (typeof size === "number" && size > 0) {
-    lastObservedDbSizeBytes = size;
+  if (Number.isFinite(size) && size > 0) {
+    pressure.size = size;
   }
-  return lastObservedDbSizeBytes;
+  return pressure.size;
 }
 
 function isDbFullError(err) {
   const message = String(err?.message || err || "").toLowerCase();
   // D1 surfaces the cap as SQLITE_FULL ("database or disk is full") or an
-  // explicit size-limit message. Keep this narrow: a false positive triggers
-  // an unnecessary (rate-limited) prune, but matching e.g. "LIMIT" in SQL
-  // syntax errors would prune on every malformed query.
+  // explicit size-limit message. Keep this narrow: a false positive sends the
+  // row to another database.
   return (
     message.includes("sqlite_full")
     || message.includes("disk is full")
     || message.includes("database is full")
     || message.includes("exceeds the maximum size")
     || message.includes("maximum database size")
+    || message.includes("maximum db size")
   );
 }
 
-function maybeScheduleEmergencyPrune(env, ctx) {
-  if (lastObservedDbSizeBytes < D1_SOFT_LIMIT_BYTES) {
-    return;
-  }
-  const now = Date.now();
-  if (now - lastEmergencyPruneAtMs < EMERGENCY_PRUNE_COOLDOWN_MS) {
-    return;
-  }
-  lastEmergencyPruneAtMs = now;
-  if (ctx && typeof ctx.waitUntil === "function") {
-    ctx.waitUntil(emergencyPrune(env));
+const REDACTION_BATCH_LIMIT = 2000;
+const REDACTION_MAX_BATCHES = 2;
+
+async function runRetentionStatement(statement, deadline = Infinity) {
+  try {
+    return await statement.run();
+  } catch (err) {
+    if (!isD1Overload(err)) throw err;
+    // D1's overload protection uses a ten-second resource window. Retry only
+    // this idempotent retention statement, once, after that window clears.
+    await new Promise((resolve) => setTimeout(resolve, 11000));
+    if (Date.now() >= deadline) throw err;
+    return statement.run();
   }
 }
 
-async function emergencyPrune(env) {
-  console.error(
-    `EMERGENCY PRUNE: db size ${lastObservedDbSizeBytes} bytes >= soft limit ${D1_SOFT_LIMIT_BYTES}; pruning with halved retention windows`,
-  );
-  await pruneOldEvents(env, { retentionScale: 0.5, maxBatches: 24 });
+// Receipt keys are scattered across the primary index. At capacity, 500
+// deletions every 3s can touch 2,000 keys in D1's ten-second resource window,
+// then leave a minute with no space for inserts. Spread smaller batches over
+// the tick (at most 6 x 250 keys per window), including during catch-up.
+// Keep eight full days even under pressure: clients can replay for seven.
+async function pruneUsageReceipts(db, scheduledTime = Date.now()) {
+  const limit = 250;
+  // Anchor to the scheduled tick, not delivery: a delayed start must not
+  // spill into the next pass. Reserve 20 seconds for the last in-flight query.
+  const deadline = Math.min(scheduledTime, Date.now()) + 280_000;
+  if (Date.now() >= deadline) return;
+  const statement = db.prepare(`DELETE FROM usage_report_ledger WHERE receipt_key IN (
+    SELECT receipt_key FROM usage_report_ledger INDEXED BY idx_usage_report_ledger_created
+    WHERE created_at < unixepoch('now', '-8 days') ORDER BY created_at LIMIT ?
+  )`).bind(limit);
+  for (let batch = 0; batch < 160; batch++) {
+    if (batch) await new Promise((resolve) => setTimeout(resolve, 1700));
+    if (Date.now() >= deadline) break;
+    const result = await runRetentionStatement(statement, deadline);
+    if ((result.meta?.changes ?? 0) < limit) break;
+  }
 }
 
-// Retention windows, in days, per event type. Children (turn_details /
-// session_details) are deleted before their parent events rows to satisfy the
-// FOREIGN KEY (event_id) constraints.
-//
-// Rationale:
-// - turn_end / session_start / onboarding_step are the high-volume rows that
-//   filled the database; their aggregate signal is captured in the
-//   daily_active_users rollup at insert time.
-// - session_end / session_crash power the headline "total users" and crash
-//   metrics; keep them for 12 months per the documented retention policy.
-// - install and feedback rows are tiny and act as identity/product anchors;
-//   they are never pruned here.
-// - web_pageview is the high-volume website row; keep a 90-day raw tail in D1
-//   (matching firehose retention) and prune beyond it. web_cta_click is the
-//   low-volume conversion anchor; keep 12 months. Web vitals need only a
-//   30-day performance window; classified web errors remain useful for 90 days.
-// - subscription_activated and account_linked are identity/revenue anchors and
-//   are never pruned (like install / feedback).
-const RETENTION_DAYS = {
-  turn_end: 30,
-  session_start: 30,
-  onboarding_step: 30,
-  upgrade: 60,
-  auth_success: 180,
-  session_end: 365,
-  session_crash: 365,
-  session_concurrency: 365,
-  web_pageview: 90,
-  web_cta_click: 365,
-  web_vital: 30,
-  web_error: 90,
-  install_funnel: 90,
-  subscription_login: 180,
-  subscription_router_error: 90,
-  subscription_budget_exhausted: 365,
-  todo_session: 365,
-  prompt_submitted: 30,
-  telemetry_opt_out: 365,
-  desktop_update: 365,
-};
-
-const PRUNE_BATCH_LIMIT = 10000;
-const PRUNE_MAX_BATCHES_PER_RUN = 12;
-
-async function pruneOldEvents(env, options = {}) {
-  const retentionScale = options.retentionScale ?? 1;
-  const maxBatches = options.maxBatches ?? PRUNE_MAX_BATCHES_PER_RUN;
-  const linkageDays = Math.max(1, Math.round(90 * retentionScale));
-  const linkageCutoff = `-${linkageDays} days`;
+async function redactOldAttribution(env) {
   // The conversion key is deliberately short-lived. Keep the aggregate CTA and
   // install anchors, but sever the browser <-> CLI join after 90 days.
   for (const table of ["web_details", "install_details"]) {
     try {
-      await env.DB.prepare(
-        `UPDATE ${table} SET conversion_id = NULL WHERE conversion_id IS NOT NULL
-         AND event_id IN (
-           SELECT event_id FROM events
-           WHERE created_at < datetime('now', ?) AND event_id IS NOT NULL
-         )`
-      ).bind(linkageCutoff).run();
+      for (let batch = 0; batch < REDACTION_MAX_BATCHES; batch++) {
+        // Drive this from the small, partially indexed detail table. An IN
+        // subquery over old events materializes millions of unrelated IDs.
+        const result = await runRetentionStatement(env.DB.prepare(
+          `UPDATE ${table} SET conversion_id = NULL WHERE rowid IN (
+             SELECT detail.rowid FROM ${table} AS detail
+             WHERE detail.conversion_id IS NOT NULL AND EXISTS (
+               SELECT 1 FROM events
+               WHERE events.event_id = detail.event_id
+                 AND events.created_at < datetime('now', ?)
+             ) LIMIT ?
+           )`
+        ).bind("-90 days", REDACTION_BATCH_LIMIT));
+        if ((result?.meta?.changes ?? result?.changes ?? 0) < REDACTION_BATCH_LIMIT) break;
+      }
     } catch (err) {
       console.warn(`${table} attribution redaction failed`, err?.message || err);
-    }
-  }
-  let batchesUsed = 0;
-  for (const [eventType, days] of Object.entries(RETENTION_DAYS)) {
-    const scaledDays = Math.max(1, Math.round(days * retentionScale));
-    const cutoff = `-${scaledDays} days`;
-    while (batchesUsed < maxBatches) {
-      // Delete web_details children first (own try/catch: databases that
-      // predate migration 0016 have no web_details table, and that must not
-      // abort pruning of the event rows themselves).
-      if (WEB_EVENTS.includes(eventType)) {
-        try {
-          await env.DB.prepare(
-            `DELETE FROM web_details WHERE event_id IN (
-               SELECT event_id FROM events
-               WHERE event = ? AND created_at < datetime('now', ?) AND event_id IS NOT NULL
-               LIMIT ?)`
-          ).bind(eventType, cutoff, PRUNE_BATCH_LIMIT).run();
-        } catch (err) {
-          console.warn(`web_details prune failed for ${eventType}`, err?.message || err);
-        }
-      }
-      if (INSTALL_FUNNEL_EVENTS.includes(eventType)) {
-        try {
-          await env.DB.prepare(
-            `DELETE FROM install_details WHERE event_id IN (
-               SELECT event_id FROM events
-               WHERE event = ? AND created_at < datetime('now', ?) AND event_id IS NOT NULL
-               LIMIT ?)`
-          ).bind(eventType, cutoff, PRUNE_BATCH_LIMIT).run();
-        } catch (err) {
-          console.warn(`install_details prune failed for ${eventType}`, err?.message || err);
-        }
-      }
-      if (eventType === "desktop_update") {
-        try {
-          await env.DB.prepare(
-            `DELETE FROM desktop_update_details WHERE event_id IN (
-               SELECT event_id FROM events
-               WHERE event = ? AND created_at < datetime('now', ?) AND event_id IS NOT NULL
-               LIMIT ?)`
-          ).bind(eventType, cutoff, PRUNE_BATCH_LIMIT).run();
-        } catch (err) {
-          console.warn(`desktop_update_details prune failed`, err?.message || err);
-        }
-      }
-      if (eventType === "todo_session") {
-        try {
-          await env.DB.prepare(
-            `DELETE FROM todo_session_details WHERE event_id IN (
-               SELECT event_id FROM events
-               WHERE event = ? AND created_at < datetime('now', ?) AND event_id IS NOT NULL
-               LIMIT ?)`
-          ).bind(eventType, cutoff, PRUNE_BATCH_LIMIT).run();
-        } catch (err) {
-          console.warn("todo_session_details prune failed", err?.message || err);
-        }
-      }
-      try {
-        // Delete detail children first so the events FK never blocks the prune.
-        await env.DB.prepare(
-          `DELETE FROM turn_details WHERE event_id IN (
-             SELECT event_id FROM events
-             WHERE event = ? AND created_at < datetime('now', ?) AND event_id IS NOT NULL
-             LIMIT ?)`
-        ).bind(eventType, cutoff, PRUNE_BATCH_LIMIT).run();
-        await env.DB.prepare(
-          `DELETE FROM session_details WHERE event_id IN (
-             SELECT event_id FROM events
-             WHERE event = ? AND created_at < datetime('now', ?) AND event_id IS NOT NULL
-             LIMIT ?)`
-        ).bind(eventType, cutoff, PRUNE_BATCH_LIMIT).run();
-        const result = await env.DB.prepare(
-          `DELETE FROM events WHERE id IN (
-             SELECT id FROM events
-             WHERE event = ? AND created_at < datetime('now', ?)
-             LIMIT ?)`
-        ).bind(eventType, cutoff, PRUNE_BATCH_LIMIT).run();
-        if (!env.DB_MAIN) observeDbSize(result);
-        const changes = result?.meta?.changes ?? result?.changes ?? 0;
-        // Empty event families must not consume the deletion budget, or adding
-        // a family permanently starves later families of retention checks.
-        if (changes > 0) batchesUsed += 1;
-        if (changes < PRUNE_BATCH_LIMIT) {
-          break;
-        }
-      } catch (err) {
-        console.warn(`retention prune failed for ${eventType}`, err?.message || err);
-        break;
-      }
     }
   }
 }
@@ -1138,6 +1039,16 @@ async function insertConcurrencyDetails(env, body) {
     console.warn("concurrency detail write failed", err?.message || err);
     return false;
   }
+}
+
+// Bind NULL explicitly: omitting a column would apply D1's DEFAULT 0. Lifecycle
+// counts may span many responses, so do not apply the per-report limit or infer
+// a total from potentially partial buckets. Each table filters to its columns.
+function lifecycleTokenEntries(body) {
+  return USAGE_TOKEN_FIELDS.map((name) => {
+    const value = body[name];
+    return [name, Number.isSafeInteger(value) && value >= 0 ? value : null];
+  });
 }
 
 async function insertEvent(env, body) {
@@ -1403,11 +1314,7 @@ async function insertEvent(env, body) {
       ["turn_active_duration_ms", body.turn_active_duration_ms ?? null],
       ["idle_before_turn_ms", body.idle_before_turn_ms ?? null],
       ["idle_after_turn_ms", body.idle_after_turn_ms ?? null],
-      ["input_tokens", body.input_tokens || 0],
-      ["output_tokens", body.output_tokens || 0],
-      ["cache_read_input_tokens", body.cache_read_input_tokens || 0],
-      ["cache_creation_input_tokens", body.cache_creation_input_tokens || 0],
-      ["total_tokens", body.total_tokens || 0],
+      ...lifecycleTokenEntries(body),
       ["turn_success", boolToInt(body.turn_success)],
       ["turn_abandoned", boolToInt(body.turn_abandoned)],
       ["turn_end_reason", body.turn_end_reason || null],
@@ -1453,11 +1360,7 @@ async function insertEvent(env, body) {
       ["file_write_calls", body.file_write_calls || 0],
       ["tests_run", body.tests_run || 0],
       ["tests_passed", body.tests_passed || 0],
-      ["input_tokens", body.input_tokens || 0],
-      ["output_tokens", body.output_tokens || 0],
-      ["cache_read_input_tokens", body.cache_read_input_tokens || 0],
-      ["cache_creation_input_tokens", body.cache_creation_input_tokens || 0],
-      ["total_tokens", body.total_tokens || 0],
+      ...lifecycleTokenEntries(body),
       ["feature_memory_used", boolToInt(body.feature_memory_used)],
       ["feature_swarm_used", boolToInt(body.feature_swarm_used)],
       ["feature_web_used", boolToInt(body.feature_web_used)],
@@ -1550,9 +1453,7 @@ async function insertTurnDetails(env, body, columns) {
     ["turn_success", boolToInt(body.turn_success)],
     ["turn_abandoned", boolToInt(body.turn_abandoned)],
     ["turn_end_reason", body.turn_end_reason || null],
-    ["input_tokens", body.input_tokens || 0],
-    ["output_tokens", body.output_tokens || 0],
-    ["total_tokens", body.total_tokens || 0],
+    ...lifecycleTokenEntries(body),
     ["assistant_responses", body.assistant_responses || 0],
     ["first_assistant_response_ms", body.first_assistant_response_ms ?? null],
     ["first_tool_call_ms", body.first_tool_call_ms ?? null],
@@ -2287,11 +2188,7 @@ async function insertDynamic(env, table, entries) {
   const sql = `INSERT OR IGNORE INTO ${table} (${columns.join(", ")}) VALUES (${placeholders})`;
   const values = entries.map(([, value]) => value);
   const result = await env.DB.prepare(sql).bind(...values).run();
-  if (env.DB_MAIN) {
-    lastObservedBulkDbSizeBytes = result?.meta?.size_after || lastObservedBulkDbSizeBytes;
-  } else {
-    observeDbSize(result);
-  }
+  observeDbSize(result, env);
   return result;
 }
 
@@ -2325,6 +2222,14 @@ export function normalizeUsageReportEvent(body) {
   for (const field of ["provider", "model", "build_channel"]) {
     if (body[field] != null && (typeof body[field] !== "string" || body[field].trim().length > 120)) return `Invalid usage_report ${field}`;
   }
+  for (const field of ["requested_model", "resolved_model"]) {
+    const value = body[field];
+    if (value != null && (typeof value !== "string" || !value.trim()
+      || new TextEncoder().encode(value).length > 120 || /[\u0000-\u001f\u007f-\u009f]/u.test(value))) {
+      return `Invalid usage_report ${field}`;
+    }
+    if (value != null) body[field] = normalizeUsageLabel(value);
+  }
   body.usage_contract_version ??= 1;
   if (![1, 2].includes(body.usage_contract_version)) return "Invalid usage_report usage_contract_version";
   if (body.usage_contract_version === 2 && body.occurred_at == null) return "Missing usage_report occurred_at";
@@ -2348,6 +2253,14 @@ export function normalizeUsageReportEvent(body) {
   body.model = normalizeUsageLabel(body.model);
   if (!body.model) {
     return "Missing usage_report model";
+  }
+  // Resolution is response-observed metadata, not a historical alias rewrite.
+  // Old clients retain their original model and unknown attribution (NULL).
+  if (body.resolved_model != null) {
+    body.requested_model ??= body.model;
+    body.model = body.resolved_model;
+  } else if (body.requested_model != null) {
+    body.model = body.requested_model;
   }
   const suppliedTotal = body.total_tokens;
   for (const field of USAGE_TOKEN_FIELDS) {
@@ -2381,8 +2294,9 @@ async function recordDailyModelUsage(env, body) {
     INSERT INTO usage_report_ledger (
       usage_date, source, provider, model, build_channel, is_ci, responses,
       input_tokens, output_tokens, cache_read_input_tokens,
-      cache_creation_input_tokens, total_tokens, receipt_key, usage_contract_version
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      cache_creation_input_tokens, total_tokens, receipt_key, usage_contract_version,
+      requested_model, resolved_model, telemetry_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(receipt_key) DO NOTHING
   `).bind(
     usageDate,
@@ -2399,6 +2313,9 @@ async function recordDailyModelUsage(env, body) {
     body.total_tokens,
     receiptKey,
     body.usage_contract_version,
+    body.requested_model ?? null,
+    body.resolved_model ?? null,
+    body.id || null,
   ).run();
 }
 

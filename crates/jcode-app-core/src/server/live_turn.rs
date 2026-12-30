@@ -13,7 +13,7 @@
 //! `Done`/`Error` event (id 0) so attached clients can settle the externally
 //! started turn in their UI.
 
-use super::turn_failover::process_reserved_locked_message_with_server_failover;
+use super::turn_failover::process_reserved_locked_context_with_server_failover;
 use super::{
     SwarmEvent, SwarmMember, truncate_detail, update_member_status,
     update_member_status_with_report,
@@ -24,9 +24,7 @@ use futures::FutureExt;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-#[cfg(test)]
-use tokio::sync::Mutex;
-use tokio::sync::{OwnedMutexGuard, RwLock, broadcast};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock, broadcast};
 
 use super::SessionAgents;
 
@@ -39,6 +37,7 @@ pub(super) struct LiveTurnSwarmContext {
     pub event_history: Arc<RwLock<VecDeque<SwarmEvent>>>,
     pub event_counter: Arc<AtomicU64>,
     pub event_tx: broadcast::Sender<SwarmEvent>,
+    elapsed_review_task: Option<String>,
 }
 
 impl LiveTurnSwarmContext {
@@ -55,8 +54,28 @@ impl LiveTurnSwarmContext {
             event_history: Arc::clone(event_history),
             event_counter: Arc::clone(event_counter),
             event_tx: event_tx.clone(),
+            elapsed_review_task: None,
         }
     }
+
+    pub(super) fn for_stall(mut self, task: &crate::bus::BackgroundTaskStalled) -> Self {
+        self.elapsed_review_task = task.elapsed_review.then(|| task.task_id.clone());
+        self
+    }
+}
+
+// Match the gateway's complete terminal, not arbitrary 409s or provider text
+// quoting it. Tracked native sends may add a continuity fence. Leave that fence
+// intact: this receipt can only suppress another timer, never authorize replay.
+fn hosted_login_denied(error: &anyhow::Error) -> bool {
+    const PREFIX: &str = "turn failed (409 Conflict): turn execution or persistence failed: ";
+    const UNCONFIRMED: &str = "hosted turn outcome unknown: could not confirm original turn";
+    let detail = match error.chain().count() {
+        1 => error.to_string(),
+        2 if error.to_string() == UNCONFIRMED => error.root_cause().to_string(),
+        _ => return false,
+    };
+    detail.strip_prefix(PREFIX) == Some(jcode_provider_core::recovery::HOSTED_LOGIN_REJECTED)
 }
 
 /// Reserve the live agent for `session_id` when the session has at least one
@@ -101,6 +120,18 @@ pub(super) async fn idle_live_agent(
     Some(agent)
 }
 
+/// Content and presentation metadata for a server-initiated turn.
+pub(super) struct LiveTurnInput {
+    pub message: String,
+    pub images: Vec<(String, String)>,
+    pub inline_html: bool,
+    pub mobile_command: Option<uuid::Uuid>,
+    pub system_reminder: Option<String>,
+    /// None is a peer user prompt, with or without attachments.
+    pub display_role: Option<crate::session::StoredDisplayRole>,
+    pub status_detail: Option<String>,
+}
+
 /// Spawn `message` as a full tracked turn in a live session.
 ///
 /// Mirrors the client-initiated turn lifecycle: the swarm member is marked
@@ -110,19 +141,67 @@ pub(super) async fn idle_live_agent(
 /// finish rendering the externally started turn.
 pub(super) async fn spawn_tracked_live_turn(
     session_id: &str,
-    mut agent: OwnedMutexGuard<Agent>,
+    agent: OwnedMutexGuard<Agent>,
     message: String,
     system_reminder: Option<String>,
     display_role: Option<crate::session::StoredDisplayRole>,
     status_detail: Option<String>,
     swarm: LiveTurnSwarmContext,
 ) -> bool {
-    let Ok(_admission) = crate::runtime_activity::global().try_enter_session(session_id) else {
-        return false;
-    };
-    let Ok(turn_lease) = agent.claim_server_turn() else {
-        return false;
-    };
+    spawn_tracked_live_turn_with_images(
+        session_id,
+        agent,
+        LiveTurnInput {
+            message,
+            images: Vec::new(),
+            inline_html: false,
+            mobile_command: None,
+            system_reminder,
+            // Only server wakes default to a system notice. Mobile sends
+            // bypass this wrapper and already fan out a PeerUserMessage.
+            display_role: Some(display_role.unwrap_or(crate::session::StoredDisplayRole::System)),
+            status_detail,
+        },
+        swarm,
+    )
+    .await
+    .is_ok()
+}
+
+pub(super) enum LiveTurnError {
+    Unavailable,
+    // This is not lock contention. Only an explicit input may ask to check
+    // the earlier receipt, and only on the runtime that refused admission.
+    VerifyHosted(Arc<Mutex<Agent>>),
+}
+
+pub(super) async fn spawn_tracked_live_turn_with_images(
+    session_id: &str,
+    mut agent: OwnedMutexGuard<Agent>,
+    input: LiveTurnInput,
+    swarm: LiveTurnSwarmContext,
+) -> Result<(), LiveTurnError> {
+    use jcode_provider_core::recovery::{TurnStop, turn_stop};
+
+    let LiveTurnInput {
+        message,
+        images,
+        inline_html,
+        mobile_command,
+        system_reminder,
+        display_role,
+        status_detail,
+    } = input;
+    let _admission = crate::runtime_activity::global()
+        .try_enter_session(session_id)
+        .map_err(|_| LiveTurnError::Unavailable)?;
+    let turn_lease = agent.claim_server_turn().map_err(|error| {
+        if turn_stop(&error.to_string()) == Some(TurnStop::Unknown) {
+            LiveTurnError::VerifyHosted(Arc::clone(OwnedMutexGuard::mutex(&agent)))
+        } else {
+            LiveTurnError::Unavailable
+        }
+    })?;
     if swarm
         .members
         .read()
@@ -155,30 +234,42 @@ pub(super) async fn spawn_tracked_live_turn(
     let session_id = session_id.to_string();
     crate::runtime_activity::spawn_session(&session_id.clone(), async move {
         let start_message_index = agent.message_count();
+        let review = swarm.elapsed_review_task.as_deref().map(|task_id| {
+            (
+                task_id,
+                agent.provider_model_selection_generation(),
+                crate::auth::auth_status_generation(),
+            )
+        });
         let pending_queue = agent.soft_interrupt_queue();
         let (result, stop_reason) = catch_live_turn_panic(async {
-            if let Some(display_role) = display_role {
-                agent
-                    .run_reserved_streaming_mpsc(
+            let Some(display_role) = display_role else {
+                let turn =
+                    super::turn_failover::process_reserved_locked_message_with_server_failover(
+                        &mut agent,
                         &turn_lease,
                         &message,
-                        vec![],
+                        images,
                         system_reminder,
                         event_tx.clone(),
-                        Some(display_role),
-                    )
-                    .await
-            } else {
-                process_reserved_locked_message_with_server_failover(
-                    &mut agent,
-                    &turn_lease,
-                    &message,
-                    vec![],
-                    system_reminder,
-                    event_tx.clone(),
+                    );
+                return crate::serverless_client::continuity::with_mobile_command(
+                    &session_id,
+                    mobile_command,
+                    crate::tool::inline_html::ISSUER
+                        .scope(inline_html.then(|| session_id.clone()), turn),
                 )
-                .await
-            }
+                .await;
+            };
+            process_reserved_locked_context_with_server_failover(
+                &mut agent,
+                &turn_lease,
+                &message,
+                system_reminder,
+                display_role,
+                event_tx.clone(),
+            )
+            .await
         })
         .await;
         let completion_report = agent.recent_assistant_output_tail_after(start_message_index);
@@ -209,6 +300,14 @@ pub(super) async fn spawn_tracked_live_turn(
                 let _ = event_tx.send(ServerEvent::Done { id: 0 });
             }
             Err(error) => {
+                if let Some((task_id, selection, auth)) = review
+                    && reservation.provider_model_selection_generation() == selection
+                    && !turn_lease.was_interrupted(&reservation.graceful_shutdown_signal())
+                    && reservation.message_count() > start_message_index
+                    && hosted_login_denied(&error)
+                {
+                    reservation.record_elapsed_review_denial(task_id, auth);
+                }
                 let message = crate::util::format_error_chain(&error);
                 if let Err(persist_error) = reservation.persist_turn_error(&message) {
                     crate::logging::error(&format!(
@@ -218,7 +317,7 @@ pub(super) async fn spawn_tracked_live_turn(
                 }
                 crate::logging::error(&format!(
                     "Server-initiated turn failed for live session {}: {}",
-                    session_id, error
+                    session_id, message
                 ));
                 update_member_status_with_report(
                     &session_id,
@@ -248,11 +347,13 @@ pub(super) async fn spawn_tracked_live_turn(
         events.finish().await;
         drop(turn_lease);
     })
-    .is_some()
+    .map(|_| ())
+    .ok_or(LiveTurnError::Unavailable)
 }
 
 /// Run `message` immediately as a tracked turn if the session is live and
-/// idle. Returns `true` when the turn was started.
+/// idle. Returns `true` when the turn was started or a repeated review was
+/// intentionally handled without waking the agent.
 pub(super) async fn run_live_turn_if_idle(
     session_id: &str,
     message: &str,
@@ -263,6 +364,15 @@ pub(super) async fn run_live_turn_if_idle(
     let Some(agent) = idle_live_agent(session_id, sessions, &swarm.members).await else {
         return false;
     };
+    if swarm
+        .elapsed_review_task
+        .as_deref()
+        .is_some_and(|task_id| agent.elapsed_review_denied(task_id))
+    {
+        // The notification was already delivered. Do not queue this review as
+        // a soft interrupt or claim a turn that would invalidate the receipt.
+        return true;
+    }
     let detail = Some(truncate_detail(message, 120)).filter(|detail| !detail.is_empty());
     spawn_tracked_live_turn(
         session_id,
@@ -348,6 +458,10 @@ mod stop_reason_tests {
 }
 
 #[cfg(test)]
+#[path = "live_context_tests.rs"]
+mod context_tests;
+
+#[cfg(test)]
 mod durable_error_tests {
     use super::*;
     use crate::message::{Message, ToolDefinition};
@@ -399,7 +513,7 @@ mod durable_error_tests {
                 }
             }
         }
-        let _restore = RestoreHome(std::env::var_os("JCODE_HOME"));
+        let _restore = RestoreHome(jcode_env::var_os("JCODE_HOME"));
         crate::env::set_var("JCODE_HOME", home.path());
         let provider = Arc::new(FailingProvider::default());
         let mut agent = Agent::new(provider.clone(), Registry::empty());
@@ -471,6 +585,7 @@ mod durable_error_tests {
         );
 
         let mut stopped = false;
+        let mut wake_entries = 0;
         let error_message = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let event = event_rx.recv().await.expect("live turn event stream");
@@ -479,6 +594,16 @@ mod durable_error_tests {
                     event => event,
                 };
                 match payload {
+                    ServerEvent::SoftInterruptInjected {
+                        content,
+                        display_role,
+                        ..
+                    } => {
+                        assert_eq!(content, "wake worker");
+                        assert_eq!(display_role.as_deref(), Some("system"));
+                        assert!(!stopped, "input delivery must precede terminal events");
+                        wake_entries += 1;
+                    }
                     ServerEvent::TurnStopped {
                         reason, message, ..
                     } => {
@@ -498,6 +623,7 @@ mod durable_error_tests {
         .await
         .expect("failed live turn must terminate");
         assert!(stopped);
+        assert_eq!(wake_entries, 1);
         assert_eq!(error_message, format!("mock HTTP 400: {FAILURE}"));
         assert_eq!(provider.0.load(Ordering::SeqCst), 1);
         assert_eq!(members.read().await[&session_id].status, "failed");

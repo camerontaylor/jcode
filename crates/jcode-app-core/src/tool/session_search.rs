@@ -19,6 +19,7 @@ use jcode_import_core::{
     load_claude_external_messages, load_codex_external_session, load_cursor_external_session,
     load_opencode_external_session, load_pi_external_session,
 };
+use jcode_serverless::gateway::HostedSessionSearch;
 use jcode_session_types::{
     SessionSearchContextLine as ResultContextLine, SessionSearchQueryProfile as QueryProfile,
     SessionSearchRenderOptions, SessionSearchReport as SearchReport,
@@ -122,24 +123,20 @@ struct SearchInput {
     exhaustive: Option<bool>,
 }
 
-pub struct SessionSearchTool;
+mod hosted;
 
-impl SessionSearchTool {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-impl Default for SessionSearchTool {
-    fn default() -> Self {
-        Self::new()
-    }
+pub(super) enum SessionSearchTool {
+    Local,
+    Hosted(HostedSessionSearch),
 }
 
 /// Warm the recent-session search indexes in the background so the first
 /// interactive `session_search` call does not pay the cold indexing cost.
 /// Covers the jcode store plus the external stores (claude/codex/pi/cursor).
 pub fn spawn_recent_index_warmup() {
+    if crate::serverless_runtime::is_agent_gateway_process() {
+        return;
+    }
     tokio::task::spawn_blocking(|| {
         let start = std::time::Instant::now();
         remove_legacy_index();
@@ -294,21 +291,28 @@ impl Tool for SessionSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search past chat sessions. Current session and tool noise hidden by default."
+        match self {
+            Self::Local => {
+                "Search past chat sessions. Current session and tool noise hidden by default."
+            }
+            Self::Hosted(_) => {
+                "Search completed prompts and replies in this account's hosted sessions. Excludes the current session by default."
+            }
+        }
     }
 
     fn parameters_schema(&self) -> Value {
-        json!({
+        let mut schema = json!({
             "type": "object",
             "properties": {
                 "intent": super::intent_schema_property(),
                 "query": {
                     "type": "string",
-                    "description": "Search query. Use distinctive keywords; stop-word-only queries are rejected."
+                    "description": "Distinctive keywords; stop-word-only queries are rejected."
                 },
                 "working_dir": {
                     "type": "string",
-                    "description": "Only sessions whose working directory matches this path prefix (case-insensitive)."
+                    "description": "Working directory path prefix, case-insensitive."
                 },
                 "limit": {
                     "type": "integer",
@@ -318,291 +322,135 @@ impl Tool for SessionSearchTool {
                 },
                 "include_current": {
                     "type": "boolean",
-                    "description": "Include the current active session. Defaults to false."
+                    "description": "Include this session. Default false."
                 },
                 "include_tools": {
                     "type": "boolean",
-                    "description": "Include raw tool calls and tool results. Defaults to false to reduce log noise. Tool intents and todo task names/descriptions are always searchable."
+                    "description": "Include raw tool calls/results. Default false; tool intents and todo names are always searched."
                 },
                 "include_system": {
                     "type": "boolean",
-                    "description": "Include system reminders and display/system messages. Defaults to false."
+                    "description": "Include system messages. Default false."
                 },
                 "max_per_session": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_MAX_PER_SESSION,
-                    "description": "Maximum hits to return from one session. Defaults to 1 for result diversity."
+                    "description": "Hits per session. Default 1."
                 },
                 "role": {
                     "type": "string",
                     "enum": ["all", "user", "assistant", "metadata"],
-                    "description": "Restrict results to a role or to metadata-only hits. Defaults to all transcript roles plus metadata."
+                    "description": "Default all."
                 },
                 "provider": {
                     "type": "string",
-                    "description": "Restrict by provider/source substring, e.g. openai, claude, codex, pi, opencode, cursor."
+                    "description": "Provider substring, e.g. openai."
                 },
                 "model": {
                     "type": "string",
-                    "description": "Restrict by model substring."
+                    "description": "Model substring."
                 },
                 "after": {
                     "type": "string",
-                    "description": "Only include sessions/messages at or after this RFC3339 timestamp or YYYY-MM-DD date."
+                    "description": "At or after this RFC3339 time or YYYY-MM-DD date."
                 },
                 "before": {
                     "type": "string",
-                    "description": "Only include sessions/messages at or before this RFC3339 timestamp or YYYY-MM-DD date."
+                    "description": "At or before; same formats as after."
                 },
                 "saved": {
                     "type": "boolean",
-                    "description": "Restrict Jcode sessions by saved/bookmarked flag."
+                    "description": "Filter Jcode sessions by saved flag."
                 },
                 "debug": {
                     "type": "boolean",
-                    "description": "Restrict Jcode sessions by debug/test flag."
+                    "description": "Filter by debug/test flag."
                 },
                 "canary": {
                     "type": "boolean",
-                    "description": "Restrict Jcode sessions by canary flag."
+                    "description": "Filter by canary flag."
                 },
                 "source": {
                     "type": "string",
                     "enum": ["all", "jcode", "claude", "codex", "pi", "opencode", "cursor"],
-                    "description": "Restrict session source. Defaults to all available sources."
+                    "description": "Default all."
                 },
                 "include_external": {
                     "type": "boolean",
-                    "description": "Include external session sources discovered by the session picker. Defaults to true."
+                    "description": "Include non-Jcode sessions. Default true."
                 },
                 "context_before": {
                     "type": "integer",
                     "minimum": 0,
                     "maximum": MAX_CONTEXT_MESSAGES,
-                    "description": "Number of preceding messages to include around each hit."
+                    "description": "Messages shown before each hit."
                 },
                 "context_after": {
                     "type": "integer",
                     "minimum": 0,
                     "maximum": MAX_CONTEXT_MESSAGES,
-                    "description": "Number of following messages to include around each hit."
+                    "description": "Messages shown after each hit."
                 },
                 "max_scan_sessions": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_MAX_SCAN_SESSIONS,
-                    "description": "Bound the number of recent sessions scanned per source."
+                    "description": "Recent sessions scanned per source."
                 },
                 "exhaustive": {
                     "type": "boolean",
-                    "description": "Search every session instead of the recent indexed subset. Slower; for deep recall."
+                    "description": "Search every session, not just the recent indexed subset. Slower."
                 }
             },
             "required": ["query"]
-        })
+        });
+        if matches!(self, Self::Hosted(_)) {
+            hosted::restrict_schema(&mut schema);
+        }
+        schema
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
         let params: SearchInput = serde_json::from_value(input)?;
-        let limit = match validate_bounded_usize(params.limit, DEFAULT_LIMIT, 1, MAX_LIMIT, "limit")
-        {
-            Ok(limit) => limit,
+        let (text, query, options) = match params.prepare(ctx.session_id) {
+            Ok(search) => search,
             Err(message) => return Ok(ToolOutput::new(message).with_title("session_search")),
         };
-        let max_per_session = match validate_bounded_usize(
-            params.max_per_session,
-            DEFAULT_MAX_PER_SESSION,
-            1,
-            MAX_MAX_PER_SESSION,
-            "max_per_session",
-        ) {
-            Ok(max_per_session) => max_per_session.min(limit),
-            Err(message) => return Ok(ToolOutput::new(message).with_title("session_search")),
-        };
-        let context_before = match validate_bounded_usize(
-            params.context_before,
-            0,
-            0,
-            MAX_CONTEXT_MESSAGES,
-            "context_before",
-        ) {
-            Ok(value) => value,
-            Err(message) => return Ok(ToolOutput::new(message).with_title("session_search")),
-        };
-        let context_after = match validate_bounded_usize(
-            params.context_after,
-            0,
-            0,
-            MAX_CONTEXT_MESSAGES,
-            "context_after",
-        ) {
-            Ok(value) => value,
-            Err(message) => return Ok(ToolOutput::new(message).with_title("session_search")),
-        };
-        let exhaustive = params.exhaustive.unwrap_or(false);
-        let max_scan_sessions = match validate_bounded_usize(
-            params.max_scan_sessions,
-            DEFAULT_MAX_SCAN_SESSIONS,
-            1,
-            MAX_MAX_SCAN_SESSIONS,
-            "max_scan_sessions",
-        ) {
-            Ok(value) => {
-                if exhaustive {
-                    usize::MAX
-                } else {
-                    value
-                }
+        // Exhaustive dispatch: a new corpus must never inherit local access.
+        match self {
+            Self::Hosted(search) => hosted::execute(search.clone(), text, query, options).await,
+            Self::Local => {
+                anyhow::ensure!(
+                    !super::remote_exec::reserved_worker_scope(&options.current_session_id)
+                        && !crate::serverless_runtime::is_agent_gateway_process(),
+                    "hosted session search is not bound"
+                );
+                tokio::task::spawn_blocking(move || {
+                    let sessions = storage::jcode_dir()?.join("sessions");
+                    let report = search_sessions_blocking(
+                        &sessions,
+                        &query,
+                        &options,
+                        &options.current_session_id,
+                    )?;
+                    let output = if report.results.is_empty() {
+                        no_results_message(&text, &options)
+                    } else {
+                        format_results(&text, &report, &options)
+                    };
+                    Ok(ToolOutput::new(output).with_title("session_search"))
+                })
+                .await?
             }
-            Err(message) => return Ok(ToolOutput::new(message).with_title("session_search")),
-        };
-        let role_filter = match parse_role_filter(params.role.as_deref()) {
-            Ok(value) => value,
-            Err(message) => return Ok(ToolOutput::new(message).with_title("session_search")),
-        };
-        let source_filter = match normalize_source_filter(params.source.as_deref()) {
-            Ok(value) => value,
-            Err(message) => return Ok(ToolOutput::new(message).with_title("session_search")),
-        };
-        let after = match parse_datetime_filter(params.after.as_deref(), "after") {
-            Ok(value) => value,
-            Err(message) => return Ok(ToolOutput::new(message).with_title("session_search")),
-        };
-        let before = match parse_datetime_filter(params.before.as_deref(), "before") {
-            Ok(value) => value,
-            Err(message) => return Ok(ToolOutput::new(message).with_title("session_search")),
-        };
-
-        let query = QueryProfile::new(&params.query);
-        if query.is_empty() {
-            return Ok(ToolOutput::new("Query cannot be empty.").with_title("session_search"));
         }
-        if !query.is_actionable() {
-            return Ok(ToolOutput::new(format!(
-                "Query '{}' is too generic after removing common stop words. Add at least one distinctive keyword.",
-                params.query.trim()
-            ))
-            .with_title("session_search"));
-        }
-
-        let sessions_dir = storage::jcode_dir()?.join("sessions");
-
-        let options = SearchOptions {
-            current_session_id: ctx.session_id.clone(),
-            working_dir_filter: params.working_dir.clone(),
-            limit,
-            max_per_session,
-            include_current: params.include_current.unwrap_or(false),
-            include_tools: params.include_tools.unwrap_or(false),
-            include_system: params.include_system.unwrap_or(false),
-            include_external: params.include_external.unwrap_or(true),
-            role_filter,
-            provider_filter: normalize_optional_filter(params.provider),
-            model_filter: normalize_optional_filter(params.model),
-            source_filter,
-            saved_filter: params.saved,
-            debug_filter: params.debug,
-            canary_filter: params.canary,
-            after,
-            before,
-            context_before,
-            context_after,
-            max_scan_sessions,
-            exhaustive,
-        };
-
-        let report = tokio::task::spawn_blocking({
-            let session_id = ctx.session_id.clone();
-            let query = query.clone();
-            let options = options.clone();
-            move || search_sessions_blocking(&sessions_dir, &query, &options, &session_id)
-        })
-        .await??;
-
-        if report.results.is_empty() {
-            return Ok(ToolOutput::new(no_results_message(&params.query, &options))
-                .with_title("session_search"));
-        }
-
-        Ok(
-            ToolOutput::new(format_results(&params.query, &report, &options))
-                .with_title("session_search"),
-        )
     }
 }
 
-fn validate_bounded_usize(
-    value: Option<i64>,
-    default: usize,
-    min: usize,
-    max: usize,
-    name: &str,
-) -> std::result::Result<usize, String> {
-    let Some(value) = value else {
-        return Ok(default);
-    };
-    if value < min as i64 || value > max as i64 {
-        return Err(format!(
-            "{name} must be between {min} and {max}; received {value}."
-        ));
-    }
-    Ok(value as usize)
-}
-
-fn parse_role_filter(raw: Option<&str>) -> std::result::Result<Option<RoleFilter>, String> {
-    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
-        return Ok(None);
-    };
-    if raw.eq_ignore_ascii_case("all") {
-        return Ok(None);
-    }
-    RoleFilter::parse(raw).map(Some).ok_or_else(|| {
-        format!("role must be one of all, user, assistant, or metadata; received {raw}.")
-    })
-}
-
-fn normalize_optional_filter(raw: Option<String>) -> Option<String> {
-    raw.map(|value| value.trim().to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
-}
-
-fn normalize_source_filter(raw: Option<&str>) -> std::result::Result<Option<String>, String> {
-    let Some(source) = raw.map(str::trim).filter(|source| !source.is_empty()) else {
-        return Ok(None);
-    };
-    let normalized = source.to_ascii_lowercase();
-    match normalized.as_str() {
-        "all" => Ok(None),
-        "jcode" | "claude" | "claude-code" | "codex" | "pi" | "opencode" | "cursor" => {
-            Ok(Some(normalized.replace("claude-code", "claude")))
-        }
-        _ => Err(format!(
-            "source must be one of all, jcode, claude, codex, pi, opencode, or cursor; received {source}."
-        )),
-    }
-}
-
-fn parse_datetime_filter(
-    raw: Option<&str>,
-    name: &str,
-) -> std::result::Result<Option<DateTime<Utc>>, String> {
-    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
-        return Ok(None);
-    };
-    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        return Ok(Some(dt.with_timezone(&Utc)));
-    }
-    if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-        let Some(naive) = date.and_hms_opt(0, 0, 0) else {
-            return Err(format!("{name} has an invalid date: {raw}."));
-        };
-        return Ok(Some(DateTime::from_naive_utc_and_offset(naive, Utc)));
-    }
-    Err(format!(
-        "{name} must be an RFC3339 timestamp or YYYY-MM-DD date; received {raw}."
-    ))
-}
+#[path = "session_search_filters.rs"]
+mod session_search_filters;
+#[cfg(test)]
+use session_search_filters::{parse_role_filter, validate_bounded_usize};
 
 /// Synchronous search across session files with parallel raw pre-filtering and
 /// journal-aware session loading.
@@ -835,16 +683,13 @@ fn jcode_index_candidates(
         })
         .collect();
 
-    let index = session_search_index::build_or_update(&index_path, &specs, &|slot| {
+    let index = session_search_index::build_or_update(&index_path, &specs, &|slot, tokens| {
         let file = &files[slot];
-        let mut read_errors = 0;
-        read_candidate_raw(file, &mut read_errors).map(|raw| {
-            let mut text = String::with_capacity(file.session_id_hint.len() + 1 + raw.len());
-            text.push_str(&file.session_id_hint);
-            text.push(' ');
-            text.push_str(&String::from_utf8_lossy(&raw));
-            text
-        })
+        tokens.index_file(
+            &file.snapshot_path,
+            Some(&file.journal_path),
+            &[&file.session_id_hint],
+        )
     })?;
 
     Ok(index
@@ -949,9 +794,13 @@ fn score_candidates_parallel(
                 let mut outcome = SearchWorkerOutcome::default();
                 for candidate in chunk {
                     match Session::load_from_path(&candidate.snapshot_path) {
-                        Ok(session) => {
-                            append_session_results(&mut outcome.results, &session, query, options)
-                        }
+                        Ok(session) => append_session_results(
+                            &mut outcome.results,
+                            &session,
+                            crate::todo::load_session_title,
+                            query,
+                            options,
+                        ),
                         Err(_) => outcome.parse_errors += 1,
                     }
                 }
@@ -1100,16 +949,8 @@ fn external_index_candidate_paths(
                     }
                 })
                 .collect();
-            session_search_index::build_or_update(&index_path, &specs, &|slot| {
-                let path = &paths[slot];
-                std::fs::read(path).ok().map(|raw| {
-                    let path_text = path.to_string_lossy();
-                    let mut text = String::with_capacity(path_text.len() + 1 + raw.len());
-                    text.push_str(&path_text);
-                    text.push(' ');
-                    text.push_str(&String::from_utf8_lossy(&raw));
-                    text
-                })
+            session_search_index::build_or_update(&index_path, &specs, &|slot, tokens| {
+                tokens.index_file(&paths[slot], None, &[&specs[slot].key])
             })
         });
 
@@ -1204,26 +1045,19 @@ fn claude_index_candidates(
                     }
                 })
                 .collect();
-            session_search_index::build_or_update(&index_path, &specs, &|slot| {
+            session_search_index::build_or_update(&index_path, &specs, &|slot, tokens| {
                 let session = &sessions[slot];
-                let raw = std::fs::read(&session.full_path).unwrap_or_default();
-                let mut text = String::with_capacity(raw.len() + 256);
-                text.push_str(&session.full_path);
-                text.push(' ');
-                text.push_str(&session.session_id);
-                text.push(' ');
-                text.push_str(&session.first_prompt);
-                if let Some(summary) = &session.summary {
-                    text.push(' ');
-                    text.push_str(summary);
-                }
-                if let Some(project) = &session.project_path {
-                    text.push(' ');
-                    text.push_str(project);
-                }
-                text.push(' ');
-                text.push_str(&String::from_utf8_lossy(&raw));
-                Some(text)
+                tokens.index_file(
+                    Path::new(&session.full_path),
+                    None,
+                    &[
+                        &session.full_path,
+                        &session.session_id,
+                        &session.first_prompt,
+                        session.summary.as_deref().unwrap_or_default(),
+                        session.project_path.as_deref().unwrap_or_default(),
+                    ],
+                )
             })
         });
 
@@ -1501,6 +1335,7 @@ fn build_external_context(
 fn append_session_results(
     results: &mut Vec<SearchResult>,
     session: &Session,
+    load_title: impl FnOnce(&str) -> Option<String>,
     query: &QueryProfile,
     options: &SearchOptions,
 ) {
@@ -1520,15 +1355,18 @@ fn append_session_results(
         return;
     }
 
+    let display_title = jcode_session_display_title(session, load_title(&session.id).as_deref());
+
     if role_filter_allows_metadata(options)
         && session_datetime_matches(session.updated_at, options.after, options.before)
-        && let Some(match_score) = score_message_match(&metadata_text(session), query)
+        && let Some(match_score) =
+            score_message_match(&metadata_text(session, display_title.as_deref()), query)
     {
         results.push(SearchResult {
             source: "jcode".to_string(),
             session_id: session.id.clone(),
             short_name: session.short_name.clone(),
-            title: session.display_title().map(ToOwned::to_owned),
+            title: display_title.clone(),
             working_dir: session.working_dir.clone(),
             provider_key: session.provider_key.clone(),
             model: session.model.clone(),
@@ -1579,7 +1417,7 @@ fn append_session_results(
             source: "jcode".to_string(),
             session_id: session.id.clone(),
             short_name: session.short_name.clone(),
-            title: session.display_title().map(ToOwned::to_owned),
+            title: display_title.clone(),
             working_dir: session.working_dir.clone(),
             provider_key: session.provider_key.clone(),
             model: session.model.clone(),
@@ -1598,7 +1436,24 @@ fn append_session_results(
     }
 }
 
-fn metadata_text(session: &Session) -> String {
+fn jcode_session_display_title(session: &Session, todo_title: Option<&str>) -> Option<String> {
+    fn non_empty(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|value| !value.is_empty())
+    }
+
+    non_empty(session.custom_title.as_deref())
+        .or_else(|| {
+            session
+                .saved
+                .then(|| non_empty(session.save_label.as_deref()))
+                .flatten()
+        })
+        .or_else(|| non_empty(todo_title))
+        .or_else(|| non_empty(session.title.as_deref()))
+        .map(ToOwned::to_owned)
+}
+
+fn metadata_text(session: &Session, display_title: Option<&str>) -> String {
     let mut fields = vec![
         format!("Session ID: {}", session.id),
         format!("Updated: {}", format_datetime(session.updated_at)),
@@ -1608,12 +1463,11 @@ fn metadata_text(session: &Session) -> String {
     if let Some(short_name) = &session.short_name {
         fields.push(format!("Short name: {short_name}"));
     }
-    if let Some(title) = session.display_title() {
+    if let Some(title) = display_title {
         fields.push(format!("Title: {title}"));
     }
     if let Some(generated_title) = &session.title
-        && session.custom_title.is_some()
-        && Some(generated_title.as_str()) != session.display_title()
+        && Some(generated_title.as_str()) != display_title
     {
         fields.push(format!("Generated title: {generated_title}"));
     }
@@ -1774,7 +1628,7 @@ mod searchable_text;
 use searchable_text::searchable_message_text;
 
 fn is_system_like_message(msg: &StoredMessage) -> bool {
-    msg.display_role.is_some()
+    msg.has_context_display_role()
         || msg
             .content
             .iter()
@@ -1801,49 +1655,21 @@ fn is_tool_only_message(msg: &StoredMessage) -> bool {
 }
 
 fn role_label(msg: &StoredMessage) -> &'static str {
-    if let Some(display_role) = msg.display_role {
-        return match display_role {
-            crate::session::StoredDisplayRole::System => "system",
-            crate::session::StoredDisplayRole::BackgroundTask => "background",
-        };
-    }
-
-    match msg.role {
-        crate::message::Role::User => "user",
-        crate::message::Role::Assistant => "assistant",
+    match msg.display_role {
+        Some(crate::session::StoredDisplayRole::JarvisUser) => "user",
+        Some(crate::session::StoredDisplayRole::System) => "system",
+        Some(crate::session::StoredDisplayRole::BackgroundTask) => "background",
+        Some(crate::session::StoredDisplayRole::FileActivity) => "file_activity",
+        None => match msg.role {
+            crate::message::Role::User => "user",
+            crate::message::Role::Assistant => "assistant",
+        },
     }
 }
 
-fn compare_results(a: &SearchResult, b: &SearchResult) -> std::cmp::Ordering {
-    b.score
-        .partial_cmp(&a.score)
-        .unwrap_or(std::cmp::Ordering::Equal)
-        .then_with(|| b.updated_at.cmp(&a.updated_at))
-        .then_with(|| a.session_id.cmp(&b.session_id))
-        .then_with(|| a.message_index.cmp(&b.message_index))
-}
-
-fn group_and_limit_results(
-    results: Vec<SearchResult>,
-    options: &SearchOptions,
-) -> Vec<SearchResult> {
-    let mut grouped = Vec::new();
-    let mut per_session: HashMap<String, usize> = HashMap::new();
-
-    for result in results {
-        let count = per_session.entry(result.session_id.clone()).or_default();
-        if *count >= options.max_per_session {
-            continue;
-        }
-        *count += 1;
-        grouped.push(result);
-        if grouped.len() >= options.limit {
-            break;
-        }
-    }
-
-    grouped
-}
+#[path = "session_search_grouping.rs"]
+mod session_search_grouping;
+use session_search_grouping::{compare_results, group_and_limit_results};
 
 fn render_options(options: &SearchOptions) -> SessionSearchRenderOptions {
     SessionSearchRenderOptions {

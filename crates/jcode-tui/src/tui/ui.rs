@@ -10,9 +10,19 @@
     )
 )]
 
+#[path = "ui_prompt_animation.rs"]
+mod prompt_animation;
+use prompt_animation::{
+    active_prompt_entry_animation, record_prompt_viewport, update_prompt_entry_animation,
+};
+
 #[path = "ui_copy_pane_drag.rs"]
 mod copy_pane_drag;
 pub(crate) use copy_pane_drag::*;
+#[path = "ui_frame_rendering.rs"]
+mod frame_rendering;
+pub use frame_rendering::draw;
+pub(crate) use frame_rendering::link_target_from_screen_with_state;
 
 use super::info_widget;
 use super::markdown;
@@ -28,6 +38,7 @@ use super::{DisplayMessage, DisplayMessageRoleExt, ProcessingStatus, TuiState};
 use crate::message::ToolCall;
 use ratatui::{prelude::*, widgets::Paragraph};
 use serde::Serialize;
+use std::borrow::Cow;
 #[cfg(test)]
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque, hash_map::DefaultHasher};
@@ -75,6 +86,10 @@ mod memory_estimates;
 mod memory_ui;
 #[path = "ui_messages.rs"]
 mod messages;
+pub(crate) use messages::{
+    OAUTH_LOGIN_DETAILS_MARKER, is_collapsed_agent_dm, is_oauth_login_progress_card,
+    parse_oauth_sign_in_link, strip_todo_tool_output_headers,
+};
 #[path = "ui_onboarding.rs"]
 mod onboarding;
 mod output_style;
@@ -142,12 +157,13 @@ use memory_ui::{
 };
 use memory_ui::{group_into_tiles, render_memory_tiles, split_by_display_width};
 use messages::get_cached_message_lines;
+#[cfg(test)]
+pub(crate) use messages::render_tool_message;
 #[cfg_attr(test, allow(unused_imports))]
 pub(crate) use messages::{
     SWARM_AGENT_SNAPSHOT_TITLE, TodoCardAgent, TodoCardBackgroundTask, compact_swarm_await_summary,
     encode_swarm_agent_snapshot, render_assistant_message, render_background_task_message,
-    render_reasoning_message, render_swarm_message, render_system_message, render_tool_message,
-    render_usage_message,
+    render_reasoning_message, render_swarm_message, render_system_message, render_usage_message,
 };
 pub(crate) use output_style::adapt_buffer_for_emoji_preference;
 pub use pinned_ui::{
@@ -651,7 +667,7 @@ pub(crate) struct VisibleCopyTarget {
     pub key: char,
     pub kind_label: String,
     pub copied_notice: String,
-    pub content: String,
+    pub content: Arc<str>,
     /// Screen cells occupied by the rendered shortcut badge in the latest frame.
     pub badge_rect: Option<Rect>,
 }
@@ -873,174 +889,6 @@ fn prompt_viewport_state() -> &'static Mutex<PromptViewportState> {
     PROMPT_VIEWPORT_STATE.get_or_init(|| Mutex::new(PromptViewportState::default()))
 }
 
-fn active_prompt_entry_animation(now_ms: u64) -> Option<PromptViewportAnimation> {
-    #[cfg(test)]
-    {
-        TEST_PROMPT_VIEWPORT_STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            if let Some(anim) = state.active {
-                if now_ms.saturating_sub(anim.start_ms) <= PROMPT_ENTRY_ANIMATION_MS {
-                    return Some(anim);
-                }
-                state.active = None;
-            }
-            None
-        })
-    }
-    #[cfg(not(test))]
-    {
-        let mut state = match prompt_viewport_state().lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-
-        if let Some(anim) = state.active {
-            if now_ms.saturating_sub(anim.start_ms) <= PROMPT_ENTRY_ANIMATION_MS {
-                return Some(anim);
-            }
-            state.active = None;
-        }
-        None
-    }
-}
-
-fn record_prompt_viewport(visible_start: usize, visible_end: usize) {
-    if secondary_render_active() {
-        return;
-    }
-    #[cfg(test)]
-    {
-        TEST_PROMPT_VIEWPORT_STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            state.initialized = true;
-            state.last_visible_start = visible_start;
-            state.last_visible_end = visible_end;
-            state.active = None;
-        });
-        return;
-    }
-    #[cfg(not(test))]
-    {
-        let mut state = match prompt_viewport_state().lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.initialized = true;
-        state.last_visible_start = visible_start;
-        state.last_visible_end = visible_end;
-        state.active = None;
-    }
-}
-
-fn update_prompt_entry_animation(
-    user_prompt_lines: &[usize],
-    visible_start: usize,
-    visible_end: usize,
-    now_ms: u64,
-) {
-    if secondary_render_active() {
-        return;
-    }
-    #[cfg(test)]
-    {
-        TEST_PROMPT_VIEWPORT_STATE.with(|state| {
-            let mut state = state.borrow_mut();
-
-            if !state.initialized {
-                state.initialized = true;
-                state.last_visible_start = visible_start;
-                state.last_visible_end = visible_end;
-                return;
-            }
-
-            let prev_visible_start = state.last_visible_start;
-            let prev_visible_end = state.last_visible_end;
-            let viewport_changed =
-                prev_visible_start != visible_start || prev_visible_end != visible_end;
-
-            if let Some(anim) = state.active {
-                let still_fresh = now_ms.saturating_sub(anim.start_ms) <= PROMPT_ENTRY_ANIMATION_MS;
-                let still_visible = anim.line_idx >= visible_start && anim.line_idx < visible_end;
-                if still_fresh && still_visible {
-                    state.last_visible_start = visible_start;
-                    state.last_visible_end = visible_end;
-                    return;
-                }
-                if !still_fresh || !still_visible {
-                    state.active = None;
-                }
-            }
-
-            if viewport_changed && state.active.is_none() {
-                let newly_visible = user_prompt_lines.iter().copied().find(|line| {
-                    *line >= visible_start
-                        && *line < visible_end
-                        && (*line < prev_visible_start || *line >= prev_visible_end)
-                });
-                if let Some(line_idx) = newly_visible {
-                    state.active = Some(PromptViewportAnimation {
-                        line_idx,
-                        start_ms: now_ms,
-                    });
-                }
-            }
-
-            state.last_visible_start = visible_start;
-            state.last_visible_end = visible_end;
-        });
-        return;
-    }
-    #[cfg(not(test))]
-    {
-        let mut state = match prompt_viewport_state().lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-
-        if !state.initialized {
-            state.initialized = true;
-            state.last_visible_start = visible_start;
-            state.last_visible_end = visible_end;
-            return;
-        }
-
-        let prev_visible_start = state.last_visible_start;
-        let prev_visible_end = state.last_visible_end;
-        let viewport_changed =
-            prev_visible_start != visible_start || prev_visible_end != visible_end;
-
-        if let Some(anim) = state.active {
-            let still_fresh = now_ms.saturating_sub(anim.start_ms) <= PROMPT_ENTRY_ANIMATION_MS;
-            let still_visible = anim.line_idx >= visible_start && anim.line_idx < visible_end;
-            if still_fresh && still_visible {
-                state.last_visible_start = visible_start;
-                state.last_visible_end = visible_end;
-                return;
-            }
-            if !still_fresh || !still_visible {
-                state.active = None;
-            }
-        }
-
-        if viewport_changed && state.active.is_none() {
-            let newly_visible = user_prompt_lines.iter().copied().find(|line| {
-                *line >= visible_start
-                    && *line < visible_end
-                    && (*line < prev_visible_start || *line >= prev_visible_end)
-            });
-            if let Some(line_idx) = newly_visible {
-                state.active = Some(PromptViewportAnimation {
-                    line_idx,
-                    start_ms: now_ms,
-                });
-            }
-        }
-
-        state.last_visible_start = visible_start;
-        state.last_visible_end = visible_end;
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct BodyCacheKey {
     width: u16,
@@ -1066,10 +914,11 @@ struct BodyCacheKey {
     /// body exactly like an image-set change does.
     expanded_images_version: u64,
     /// Live swarm-member data renders beneath the tool call that spawned each
-    /// member, so status/todo/tool-intent updates must invalidate the body.
+    /// member. A change needs to refresh those rows, not the entire body.
     swarm_members_signature: u64,
     latex_rendering: crate::config::LatexRenderingMode,
     show_link_urls: bool,
+    last_response_age_label: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1083,13 +932,26 @@ struct BodyCacheEntry {
     /// stitches older history above a cached suffix must verify numbering
     /// continuity against the offset the base was built with.
     prompt_offset: usize,
+    /// Includes queued prompts, which also affect baked-in prompt colors.
+    prompt_color_count: usize,
 }
 
 const BODY_CACHE_MAX_ENTRIES: usize = 8;
 // Keep enough room for a single large transcript snapshot so long sessions do not
 // fall off a hard per-entry cache cliff and get rebuilt every frame.
 const BODY_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
-const BODY_OVERSIZED_CACHE_MAX_ENTRIES: usize = 2;
+// A scrollbar toggle needs two hot widths. Larger LRU histories help small
+// chats, but a window drag must not pin a copy of a long transcript at every
+// intermediate size. Apply the same policy to full frames, which own body Arcs.
+const HOT_PREP_ENTRIES: usize = 2;
+
+fn prep_cache_budget(entries: usize, max_bytes: usize) -> usize {
+    if entries > HOT_PREP_ENTRIES {
+        512 * 1024
+    } else {
+        max_bytes
+    }
+}
 
 #[derive(Default)]
 struct BodyCacheState {
@@ -1141,150 +1003,6 @@ impl BodyCacheState {
     }
 
     #[cfg(test)]
-    fn best_incremental_base(
-        &self,
-        key: &BodyCacheKey,
-        _msg_count: usize,
-    ) -> Option<(Arc<PreparedMessages>, usize)> {
-        let regular = self
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry.msg_count > 0
-                    && entry.key.width == key.width
-                    && entry.key.diff_mode == key.diff_mode
-                    && entry.key.diagram_mode == key.diagram_mode
-                    && entry.key.centered == key.centered
-                    && entry.key.compact_thinking == key.compact_thinking
-                    && entry.key.mermaid_aspect_bucket == key.mermaid_aspect_bucket
-                    // Anchored inline images render inside the body, and a
-                    // late-arriving image may target an already-prepared
-                    // message; only reuse bases built with the same image set.
-                    && entry.key.pin_images == key.pin_images
-                    && entry.key.inline_images_visible == key.inline_images_visible
-                    && entry.key.images_signature == key.images_signature
-                    && entry.key.expanded_images_version == key.expanded_images_version
-                    && entry.key.swarm_members_signature == key.swarm_members_signature
-                    && entry.key.latex_rendering == key.latex_rendering
-                    && entry.key.show_link_urls == key.show_link_urls
-            })
-            .max_by_key(|entry| entry.msg_count)
-            .map(|entry| (entry.prepared.clone(), entry.msg_count));
-        let oversized = self
-            .oversized_entries
-            .iter()
-            .filter(|entry| {
-                entry.msg_count > 0
-                    && entry.key.width == key.width
-                    && entry.key.diff_mode == key.diff_mode
-                    && entry.key.diagram_mode == key.diagram_mode
-                    && entry.key.centered == key.centered
-                    && entry.key.compact_thinking == key.compact_thinking
-                    && entry.key.mermaid_aspect_bucket == key.mermaid_aspect_bucket
-                    // Anchored inline images render inside the body, and a
-                    // late-arriving image may target an already-prepared
-                    // message; only reuse bases built with the same image set.
-                    && entry.key.pin_images == key.pin_images
-                    && entry.key.inline_images_visible == key.inline_images_visible
-                    && entry.key.images_signature == key.images_signature
-                    && entry.key.expanded_images_version == key.expanded_images_version
-                    && entry.key.swarm_members_signature == key.swarm_members_signature
-                    && entry.key.latex_rendering == key.latex_rendering
-                    && entry.key.show_link_urls == key.show_link_urls
-            })
-            .max_by_key(|entry| entry.msg_count)
-            .map(|entry| (entry.prepared.clone(), entry.msg_count));
-
-        match (regular, oversized) {
-            (Some(left), Some(right)) => {
-                if left.1 >= right.1 {
-                    Some(left)
-                } else {
-                    Some(right)
-                }
-            }
-            (Some(entry), None) | (None, Some(entry)) => Some(entry),
-            (None, None) => None,
-        }
-    }
-
-    fn take_best_incremental_base(
-        &mut self,
-        key: &BodyCacheKey,
-    ) -> Option<(Arc<PreparedMessages>, usize, usize)> {
-        let regular = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                entry.msg_count > 0
-                    && entry.key.width == key.width
-                    && entry.key.diff_mode == key.diff_mode
-                    && entry.key.diagram_mode == key.diagram_mode
-                    && entry.key.centered == key.centered
-                    && entry.key.compact_thinking == key.compact_thinking
-                    && entry.key.mermaid_aspect_bucket == key.mermaid_aspect_bucket
-                    // Anchored inline images render inside the body, and a
-                    // late-arriving image may target an already-prepared
-                    // message; only reuse bases built with the same image set.
-                    && entry.key.pin_images == key.pin_images
-                    && entry.key.inline_images_visible == key.inline_images_visible
-                    && entry.key.images_signature == key.images_signature
-                    && entry.key.expanded_images_version == key.expanded_images_version
-                    && entry.key.swarm_members_signature == key.swarm_members_signature
-                    && entry.key.latex_rendering == key.latex_rendering
-                    && entry.key.show_link_urls == key.show_link_urls
-            })
-            .max_by_key(|(_, entry)| entry.msg_count)
-            .map(|(idx, entry)| (false, idx, entry.msg_count));
-        let oversized = self
-            .oversized_entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                entry.msg_count > 0
-                    && entry.key.width == key.width
-                    && entry.key.diff_mode == key.diff_mode
-                    && entry.key.diagram_mode == key.diagram_mode
-                    && entry.key.centered == key.centered
-                    && entry.key.compact_thinking == key.compact_thinking
-                    && entry.key.mermaid_aspect_bucket == key.mermaid_aspect_bucket
-                    // Anchored inline images render inside the body, and a
-                    // late-arriving image may target an already-prepared
-                    // message; only reuse bases built with the same image set.
-                    && entry.key.pin_images == key.pin_images
-                    && entry.key.inline_images_visible == key.inline_images_visible
-                    && entry.key.images_signature == key.images_signature
-                    && entry.key.expanded_images_version == key.expanded_images_version
-                    && entry.key.swarm_members_signature == key.swarm_members_signature
-                    && entry.key.latex_rendering == key.latex_rendering
-                    && entry.key.show_link_urls == key.show_link_urls
-            })
-            .max_by_key(|(_, entry)| entry.msg_count)
-            .map(|(idx, entry)| (true, idx, entry.msg_count));
-
-        let chosen = match (regular, oversized) {
-            (Some(left), Some(right)) => {
-                if left.2 >= right.2 {
-                    left
-                } else {
-                    right
-                }
-            }
-            (Some(entry), None) | (None, Some(entry)) => entry,
-            (None, None) => return None,
-        };
-
-        let (is_oversized, idx, msg_count) = chosen;
-        let entry = if is_oversized {
-            self.oversized_entries.remove(idx)?
-        } else {
-            self.entries.remove(idx)?
-        };
-        Some((entry.prepared, msg_count, entry.prompt_offset))
-    }
-
-    #[cfg(test)]
     fn insert(
         &mut self,
         key: BodyCacheKey,
@@ -1293,7 +1011,7 @@ impl BodyCacheState {
         prompt_offset: usize,
     ) {
         let prepared_bytes = estimate_prepared_messages_bytes(&prepared);
-        self.insert_with_bytes(key, prepared, prepared_bytes, msg_count, prompt_offset);
+        self.insert_with_bytes(key, prepared, prepared_bytes, msg_count, prompt_offset, 0);
     }
 
     fn insert_with_bytes(
@@ -1303,6 +1021,7 @@ impl BodyCacheState {
         prepared_bytes: usize,
         msg_count: usize,
         prompt_offset: usize,
+        prompt_color_count: usize,
     ) {
         if prepared_bytes > BODY_CACHE_MAX_BYTES {
             if let Some(pos) = self
@@ -1318,8 +1037,9 @@ impl BodyCacheState {
                 prepared_bytes,
                 msg_count,
                 prompt_offset,
+                prompt_color_count,
             });
-            while self.oversized_entries.len() > BODY_OVERSIZED_CACHE_MAX_ENTRIES {
+            while self.oversized_entries.len() > HOT_PREP_ENTRIES {
                 self.oversized_entries.pop_back();
             }
             return;
@@ -1350,9 +1070,10 @@ impl BodyCacheState {
             prepared_bytes,
             msg_count,
             prompt_offset,
+            prompt_color_count,
         });
         while self.entries.len() > BODY_CACHE_MAX_ENTRIES
-            || self.total_bytes() > BODY_CACHE_MAX_BYTES
+            || self.total_bytes() > prep_cache_budget(self.entries.len(), BODY_CACHE_MAX_BYTES)
         {
             self.entries.pop_back();
         }
@@ -1391,6 +1112,7 @@ struct FullPrepCacheKey {
     swarm_members_signature: u64,
     latex_rendering: crate::config::LatexRenderingMode,
     show_link_urls: bool,
+    last_response_age_label: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1404,7 +1126,6 @@ const FULL_PREP_CACHE_MAX_ENTRIES: usize = 4;
 // Full prepared frames duplicate some body data, so give them enough headroom to
 // retain the active large transcript instead of forcing full recomposition.
 const FULL_PREP_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
-const FULL_PREP_OVERSIZED_CACHE_MAX_ENTRIES: usize = 2;
 
 #[derive(Default)]
 struct FullPrepCacheState {
@@ -1486,7 +1207,7 @@ impl FullPrepCacheState {
                 prepared,
                 prepared_bytes,
             });
-            while self.oversized_entries.len() > FULL_PREP_OVERSIZED_CACHE_MAX_ENTRIES {
+            while self.oversized_entries.len() > HOT_PREP_ENTRIES {
                 self.oversized_entries.pop_back();
             }
             return;
@@ -1513,7 +1234,7 @@ impl FullPrepCacheState {
             prepared_bytes,
         });
         while self.entries.len() > FULL_PREP_CACHE_MAX_ENTRIES
-            || self.total_bytes() > FULL_PREP_CACHE_MAX_BYTES
+            || self.total_bytes() > prep_cache_budget(self.entries.len(), FULL_PREP_CACHE_MAX_BYTES)
         {
             self.entries.pop_back();
         }
@@ -1566,6 +1287,8 @@ pub(super) fn release_frame_refs_to_body(base: &Arc<PreparedMessages>) {
 /// Drop only reconstructible presentation data. Call after retaining a bounded
 /// terminal frame so idle repaints cannot immediately recreate these caches.
 pub(crate) fn release_idle_render_caches() {
+    messages::clear_todo_payload_cache();
+    prepare::clear_assistant_aux_cache();
     jcode_tui_messages::clear_message_cache();
     jcode_tui_markdown::clear_highlight_cache();
     if let Ok(mut cache) = body_cache().lock() {
@@ -1956,12 +1679,14 @@ impl CopyViewportSnapshot {
         }
     }
 
-    fn wrapped_plain_line(&self, abs_line: usize) -> Option<&str> {
+    fn wrapped_plain_line(&self, abs_line: usize) -> Option<Cow<'_, str>> {
         match &self.data {
             CopyViewportData::Dense {
                 wrapped_plain_lines,
                 ..
-            } => wrapped_plain_lines.get(abs_line).map(String::as_str),
+            } => wrapped_plain_lines
+                .get(abs_line)
+                .map(|s| Cow::Borrowed(s.as_str())),
             CopyViewportData::ChatFrame { prepared } => prepared.wrapped_plain_line(abs_line),
         }
     }
@@ -2545,7 +2270,7 @@ pub(crate) fn side_pane_point_from_screen(
 fn copy_pane_line_text(pane: crate::tui::CopySelectionPane, abs_line: usize) -> Option<String> {
     copy_snapshot_for_pane(pane)?
         .wrapped_plain_line(abs_line)
-        .map(str::to_owned)
+        .map(Cow::into_owned)
 }
 
 pub(crate) fn copy_viewport_line_text(abs_line: usize) -> Option<String> {
@@ -2626,8 +2351,8 @@ pub(crate) fn copy_selection_text(range: crate::tui::CopySelectionRange) -> Opti
 
 /// Compute `(char_count, line_count)` for the current copy selection without
 /// allocating the full joined selection string. Mirrors `copy_selection_text`
-/// so the status line "N chars · M lines" matches what would be copied, but is
-/// allocation-free so it can run cheaply on every render frame / drag move.
+/// so the status line "N chars · M lines" matches what would be copied. For
+/// ordinary raw selections only the endpoint rows need displayed text.
 pub(crate) fn copy_selection_metrics(
     range: crate::tui::CopySelectionRange,
 ) -> Option<(usize, usize)> {
@@ -2671,68 +2396,20 @@ pub(crate) fn link_target_from_screen(column: u16, row: u16) -> Option<String> {
     link_target_from_snapshot(&snapshot, point)
 }
 
-/// Resolve styled markdown labels against their owning source before falling
-/// back to the existing bare-URL hit tester. No global label-to-URL registry is
-/// used, so repeated labels cannot leak destinations between messages.
-pub(crate) fn link_target_from_screen_with_state(
-    column: u16,
-    row: u16,
-    app: &dyn TuiState,
-) -> Option<String> {
-    let point = copy_point_from_screen(column, row)?;
-    if point.pane == crate::tui::CopySelectionPane::Input {
-        return None;
-    }
-    let snapshot = copy_snapshot_for_pane(point.pane)?;
-    let target = match &snapshot.data {
-        CopyViewportData::ChatFrame { prepared } => prepared.sections.iter().find_map(|section| {
-            let local = point.abs_line.checked_sub(section.line_start)?;
-            if local >= section.prepared.wrapped_lines.len() {
-                return None;
-            }
-            let (source, start, end) = match section.kind {
-                PreparedSectionKind::Body => {
-                    let boundaries = &section.prepared.message_boundaries;
-                    let index =
-                        boundaries.partition_point(|boundary| boundary.wrapped_len <= local);
-                    let message = app.display_messages().get(index)?;
-                    let end = boundaries.get(index)?.wrapped_len;
-                    let start = index
-                        .checked_sub(1)
-                        .map(|i| boundaries[i].wrapped_len)
-                        .unwrap_or(0);
-                    (message.content.as_str(), start, end)
-                }
-                PreparedSectionKind::Streaming => (
-                    app.streaming_text(),
-                    0,
-                    section.prepared.wrapped_lines.len(),
-                ),
-                _ => return None,
-            };
-            jcode_tui_markdown::markdown_link_target(
-                source,
-                section.prepared.wrapped_lines.get(start..end)?,
-                local - start,
-                point.column,
-            )
-        }),
-        CopyViewportData::Dense {
-            link_lines: Some(lines),
-            ..
-        } if point.pane == crate::tui::CopySelectionPane::SidePane => {
-            app.side_panel().focused_page().and_then(|page| {
-                jcode_tui_markdown::markdown_link_target(
-                    &page.content,
-                    lines,
-                    point.abs_line,
-                    point.column,
-                )
-            })
+fn find_oauth_sign_in_label_span(text: &str) -> Option<(usize, usize)> {
+    let mut search_from = 0;
+    while let Some(rel_start) = text[search_from..].find("Open ") {
+        let start_byte = search_from + rel_start;
+        let after_open = &text[start_byte + "Open ".len()..];
+        if let Some(rel_end) = after_open.find(" sign-in") {
+            let end_byte = start_byte + "Open ".len() + rel_end + " sign-in".len();
+            let start_col = line_display_width(&text[..start_byte]);
+            let label_width = line_display_width(&text[start_byte..end_byte]);
+            return Some((start_col, start_col + label_width));
         }
-        _ => None,
-    };
-    target.or_else(|| link_target_from_screen(column, row))
+        search_from = start_byte + "Open ".len();
+    }
+    None
 }
 
 /// Short OAuth link labels resolve against the source card, not a printed URL.
@@ -2743,10 +2420,8 @@ pub(crate) fn oauth_login_link_message_from_screen(column: u16, row: u16) -> Opt
     }
     let snapshot = copy_snapshot_for_pane(point.pane)?;
     let text = snapshot.wrapped_plain_line(point.abs_line)?;
-    let label = "Open OpenAI sign-in";
-    let start = text.find(label)?;
-    let start = line_display_width(&text[..start]);
-    if point.column < start || point.column >= start + label.len() {
+    let (start, end) = find_oauth_sign_in_label_span(&text)?;
+    if point.column < start || point.column >= end {
         return None;
     }
     match &snapshot.data {
@@ -2765,10 +2440,8 @@ pub(crate) fn inline_image_expand_target_from_screen(column: u16, row: u16) -> O
     snapshot.inline_image_id_for_label_line(point.abs_line)
 }
 
-/// If a screen click landed on a collapsed/expanded swarm notification's
-/// `▸ expand` / `▾ collapse` badge, return the transcript message index so the
-/// caller can toggle that notification. Only clicks on the trailing badge
-/// token count, so the tldr text itself stays selectable.
+/// Return the transcript message index only for clicks on the trailing toggle
+/// badge. The summary and the empty cells after the badge stay selectable.
 pub(crate) fn swarm_expand_target_from_screen(column: u16, row: u16) -> Option<usize> {
     let point = copy_point_from_screen(column, row)?;
     if point.pane != crate::tui::CopySelectionPane::Chat {
@@ -2781,18 +2454,19 @@ pub(crate) fn swarm_expand_target_from_screen(column: u16, row: u16) -> Option<u
     };
     let text = snapshot.wrapped_plain_line(point.abs_line)?;
     let trimmed = text.trim_end();
-    let badge_start = [
+    let badge_columns = [
         messages::SWARM_EXPAND_BADGE,
         messages::SWARM_COLLAPSE_BADGE,
         messages::SWARM_DIFF_EXPAND_BADGE,
         messages::SWARM_DIFF_COLLAPSE_BADGE,
     ]
-    .iter()
+    .into_iter()
     .find_map(|badge| {
         let prefix = trimmed.strip_suffix(badge)?;
-        Some(line_display_width(prefix))
+        let start = line_display_width(prefix);
+        Some(start..start + line_display_width(badge))
     })?;
-    if point.column < badge_start {
+    if !badge_columns.contains(&point.column) {
         return None;
     }
     prepared.message_index_at_line(point.abs_line)
@@ -2862,7 +2536,7 @@ pub(crate) fn debug_chat_image_regions_json() -> String {
         .iter()
         .map(|region| {
             let label_line = region.abs_line_idx.saturating_sub(1);
-            let label_text = snapshot.wrapped_plain_line(label_line).unwrap_or("");
+            let label_text = snapshot.wrapped_plain_line(label_line).unwrap_or_default();
             let label_visible = label_line >= snapshot.scroll && label_line < snapshot.visible_end;
             // The whole label line is clickable now; report its first cell as
             // the badge coordinate so existing drivers keep working.
@@ -2905,78 +2579,8 @@ pub(crate) fn debug_chat_image_regions_json() -> String {
 #[path = "ui/overflow.rs"]
 mod overflow;
 use overflow::transcript_definitely_overflows;
-pub fn draw(frame: &mut Frame, app: &dyn TuiState) {
-    if !secondary_render_active() {
-        record_idle_animation_area(None);
-    }
-    if let Some(frozen) = app.hibernation_frame()
-        && frozen.area == frame.area()
-    {
-        frame.buffer_mut().clone_from(frozen);
-        if let Some(notice) = app.hibernation_notice() {
-            // Keep the transcript, draft and scroll exactly as last painted.
-            // The notice replaces only the status line row.
-            let area = frame.area();
-            let row = last_status_area()
-                .filter(|row| area.contains(row.as_position()) && row.bottom() <= area.bottom())
-                .unwrap_or_else(|| {
-                    Rect::new(
-                        area.x,
-                        area.bottom().saturating_sub(1),
-                        area.width,
-                        area.height.min(1),
-                    )
-                });
-            clear_area(frame, row);
-            frame.render_widget(
-                Paragraph::new(notice).style(Style::default().fg(dim_color())),
-                row,
-            );
-        }
-        // In particular do not send deferred Kitty deletions while the frozen
-        // screen still shows those images. Normal rendering drains them on wake.
-        if visual_debug::is_enabled() {
-            let area = frame.area();
-            let mut capture = FrameCaptureBuilder::new(area.width, area.height);
-            capture.state.status = "hibernated".to_string();
-            capture.state.input_len = app.input().len();
-            capture.state.input_preview = app.input().chars().take(200).collect();
-            capture.state.cursor_pos = app.cursor_pos();
-            capture.state.scroll_offset = app.scroll_offset();
-            capture.state.message_count = app.display_messages().len();
-            capture.rendered_text.status_line = app.hibernation_notice().unwrap_or("").to_string();
-            capture
-                .render_order
-                .push("frozen_hibernation_frame".to_string());
-            if !secondary_render_active() {
-                visual_debug::record_frame(capture.build());
-            }
-        }
-        return;
-    }
-    // Suggestions are read many times while composing one frame. Bump the
-    // epoch here so the memo is scoped to exactly this frame.
-    app.advance_command_suggestions_epoch();
-    crate::tui::mermaid::begin_terminal_image_frame();
-    match jcode_tui_style::catch_recoverable_panic(|| {
-        crate::tui::markdown::with_deferred_mermaid_render_context(|| draw_inner(frame, app))
-    }) {
-        Ok(()) => layout_support::draw_side_panel_restore(frame, app),
-        Err(payload) => render_recovered_panic_frame(frame, &payload),
-    }
-    // Adapt the finished frame at buffer level so every widget and overlay
-    // follows the same policy. User-configured colors remain exact.
-    // Attribute explicit palette overrides before light-theme contrast repair
-    // can make distinct muted source grays converge to the same rendered ink.
-    jcode_tui_style::adapt_buffer_for_display(frame.buffer_mut());
-    adapt_buffer_for_emoji_preference(frame.buffer_mut());
-    // Classic Kitty placements must follow all text writes. Unlike Unicode
-    // placeholders they survive scrolling, so finalize even an image-free frame.
-    crate::tui::mermaid::finish_terminal_image_frame(frame.buffer_mut());
-    if !secondary_render_active() {
-        crate::tui::cloud_latency::rendered();
-    }
-}
+#[path = "ui/replay.rs"]
+mod replay;
 fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     let secondary = secondary_render_active();
     if !secondary {
@@ -3265,82 +2869,48 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         (chat_area, None)
     };
 
-    // Inline swarm strip: when `swarm_spawn_mode = inline` and this session
-    // manages agents, render a compact strip (vertical agent list by default,
-    // see `agents.swarm_strip_layout`) directly above the status line instead
-    // of a big gallery band. When the panel is focused (alt+n), the selected
-    // agent's row expands in place with its live transcript tail and todos;
-    // alt+↑/↓ select, alt+o pops out, alt+shift+p opens the swarm prompt,
-    // esc exits, and plain typing keeps flowing to the chat input. The strip stands
-    // down while the SwarmStatus dock widget (margin HUD) is showing the same
-    // agents, unless the panel is focused (keyboard interaction lives here).
-    // The stand-down is sticky (anchored blinks count as engaged, plus a short
-    // linger after disengagement) because each strip appearance adds a row to
-    // the bottom chrome and shoves the transcript up: reacting to raw
-    // frame-by-frame dock visibility made the strip pop in and out and the
-    // whole screen bounce (flicker).
-    let pinned_width = chat_area.width.saturating_sub(u16::from(
-        app.chat_native_scrollbar() && last_chat_scrollbar_visible(),
-    ));
-    let pinned_width = pinned_width.saturating_sub(left_aligned_content_inset(
-        pinned_width,
-        app.centered_mode(),
-    ));
-    let workers_in_todos = viewport::pinned_todos_show_workers(app, pinned_width);
-    let swarm_strip_lines: Vec<Line<'static>> = if !swarm_page_active
-        && app.inline_swarm_gallery_active()
-        && (app.swarm_panel_focused()
-            || (!workers_in_todos && !super::info_widget::swarm_strip_stands_down_for_dock()))
-    {
-        let members = app.inline_swarm_members();
-        if chat_area.width >= 24 {
-            let focus_key = crate::tui::keybind::swarm_panel_focus_key_label();
-            // Use the same smooth cadence as the primary status spinner.
-            let spinner_frame = (app.animation_elapsed()
-                * jcode_tui_render::swarm_gallery::STRIP_SPINNER_FPS)
-                as usize;
-            // Focused budget: chips + hints + a ~14-line detail viewport, but
-            // never more than a third of the chat column so the transcript
-            // stays usable on short terminals.
-            let focused_budget = ((chat_area.height as usize) / 3).clamp(3, 16);
-            super::info_widget::swarm_gallery::render_swarm_strip_lines(
-                &members,
-                app.swarm_panel_selected(),
-                app.swarm_panel_focused(),
-                &focus_key,
-                spinner_frame,
-                chat_area.width as usize,
-                focused_budget,
-            )
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-    let swarm_strip_height = swarm_strip_lines.len() as u16;
+    // Worker activity belongs in pinned todo lanes. The retired bottom swarm
+    // strip must not return when todos are absent or the swarm is focused.
 
     // Calculate pending messages (queued + interleave) for numbering and layout
     let pending_count = input_ui::pending_prompt_count(app);
-    let queued_height = pending_count.min(3) as u16;
+    // When the composer shows a hint row, the queue preview takes the left of
+    // that row (hint goes right), so the input keeps the full width.
+    let queue_hint = if pending_count > 0 {
+        input_ui::composer_text_hint(app).map(|(hint, _)| hint.trim().chars().count() as u16 + 2)
+    } else {
+        None
+    };
+    // The last preview can share the composer's hint row.
+    let queue_row_height = pending_count
+        .saturating_sub(usize::from(queue_hint.is_some()))
+        .min(usize::from(chat_area.height)) as u16;
+    let input_width = chat_area.width;
 
     // Count user messages to show next prompt number
     let next_prompt = input_ui::next_input_prompt_number(app);
     let user_count = next_prompt.saturating_sub(1);
 
-    // Calculate input height based on the same wrapping logic used for rendering
-    // (max 10 lines visible, scrolls if more).
-    let base_input_height =
-        input_ui::wrapped_input_line_count(app, chat_area.width, next_prompt).min(10) as u16;
-    // Add 1 line for command suggestions, shell mode hints, or the Ctrl+Enter hint.
-    let hint_line_height = input_ui::input_hint_line_height(app);
+    // Dashboard evidence belongs outside the scrollable transcript, in place
+    // of the editable prompt. Reserve exactly the rows we will paint.
+    let replay_banner = app
+        .replay_snapshot()
+        .map(|facts| replay::banner(facts, input_width));
+    let (base_input_height, hint_line_height) = if let Some(rows) = &replay_banner {
+        (rows.len() as u16, 0)
+    } else {
+        let lines =
+            input_ui::wrapped_input_line_count(app, input_width, next_prompt + pending_count);
+        (lines.min(10) as u16, input_ui::input_hint_line_height(app))
+    };
     let inline_block_height: u16 = inline_ui_height(app);
     let blocker_lines = messages::todo_blocker_footer(app.pinned_todos_payload(), chat_area.width);
     let blocker_height = blocker_lines
         .len()
         .min(usize::from(chat_area.height.saturating_sub(6))) as u16;
     let inline_ui_gap_height: u16 = blocker_height.max(if inline_block_height > 0 { 1 } else { 0 });
-    let input_height = base_input_height + hint_line_height;
+    let composer_height = base_input_height + hint_line_height;
+    let input_height = composer_height.saturating_add(queue_row_height);
 
     if let Some(ref mut capture) = debug_capture {
         capture.render_order.push("prepare_messages".to_string());
@@ -3406,8 +2976,6 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     // pinned directly below the input line.
     let overscroll_height: u16 = 1;
     let fixed_height = 1
-        + queued_height
-        + swarm_strip_height
         + notification_height
         + inline_block_height
         + inline_ui_gap_height
@@ -3567,21 +3135,21 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
                 } else {
                     content_height.max(1)
                 }), // 0 Messages (exact height; 0 when terminal-cleared)
-                Constraint::Length(queued_height), // 1 Queued messages (above status)
-                Constraint::Length(swarm_strip_height), // 2 Swarm strip (above status)
-                Constraint::Length(1),             // 3 Status line
-                Constraint::Length(notification_height), // 4 Notification line
-                Constraint::Length(inline_block_height), // 5 Inline UI
+                Constraint::Length(0),                    // 1 Retired queue row
+                Constraint::Length(0),                    // 2 Retired swarm strip slot
+                Constraint::Length(1),                    // 3 Status line
+                Constraint::Length(notification_height),  // 4 Notification line
+                Constraint::Length(inline_block_height),  // 5 Inline UI
                 Constraint::Length(inline_ui_gap_height), // 6 Inline UI/input spacing
-                Constraint::Length(input_height),  // 7 Input
-                Constraint::Length(overscroll_height), // 8 Overscroll status line
-                Constraint::Length(donut_height),  // 9 Donut animation
+                Constraint::Length(input_height),         // 7 Input
+                Constraint::Length(overscroll_height),    // 8 Overscroll status line
+                Constraint::Length(donut_height),         // 9 Donut animation
             ]
         } else {
             vec![
                 Constraint::Min(3),                       // 0 Messages (scrollable)
-                Constraint::Length(queued_height),        // 1 Queued messages (above status)
-                Constraint::Length(swarm_strip_height),   // 2 Swarm strip (above status)
+                Constraint::Length(0),                    // 1 Retired queue row
+                Constraint::Length(0),                    // 2 Retired swarm strip slot
                 Constraint::Length(1),                    // 3 Status line
                 Constraint::Length(notification_height),  // 4 Notification line
                 Constraint::Length(inline_block_height),  // 5 Inline UI
@@ -3592,24 +3160,33 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
             ]
         })
         .split(chat_area);
+    // Keep the composer visible even when the queue exceeds the viewport.
+    let queue_row_height = queue_row_height.min(chunks[7].height.saturating_sub(composer_height));
+    let input_area = Rect {
+        y: chunks[7].y + queue_row_height,
+        height: chunks[7].height.saturating_sub(queue_row_height),
+        width: input_width,
+        ..chunks[7]
+    };
+    let shared_row = queue_hint.is_some() && input_area.height > hint_line_height;
+    let queue_area = Rect::new(
+        chunks[7].x,
+        chunks[7].y,
+        input_width,
+        queue_row_height + u16::from(shared_row),
+    );
     record_status_area(chunks[3]);
-
-    // Draw the inline swarm strip directly above the status line if present.
-    if swarm_strip_height > 0 {
-        clear_area(frame, chunks[2]);
-        frame.render_widget(Paragraph::new(swarm_strip_lines.clone()), chunks[2]);
-    }
 
     // Capture layout info for visual debug
     if let Some(ref mut capture) = debug_capture {
         capture.layout.use_packed = use_packed;
         capture.layout.estimated_content_height = content_height as usize;
         capture.layout.messages_area = Some(chunks[0].into());
-        if queued_height > 0 {
-            capture.layout.queued_area = Some(chunks[1].into());
+        if queue_area.height > 0 {
+            capture.layout.queued_area = Some(queue_area.into());
         }
         capture.layout.status_area = Some(chunks[3].into());
-        capture.layout.input_area = Some(chunks[7].into());
+        capture.layout.input_area = Some(input_area.into());
         capture.layout.input_lines_raw = app.input().lines().count().max(1);
         capture.layout.input_lines_wrapped = base_input_height as usize;
 
@@ -3674,7 +3251,6 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     } else {
         diff_pane_area
     };
-    let _ = swarm_strip_height;
     note_chat_layout(ChatLayoutMetrics {
         chat_area,
         messages_area,
@@ -3690,7 +3266,12 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         capture.layout.messages_area = Some(messages_area.into());
         capture.layout.diagram_area = diagram_area.map(|r| r.into());
     }
-    record_layout_snapshot(messages_area, diagram_area, diff_pane_area, Some(chunks[7]));
+    record_layout_snapshot(
+        messages_area,
+        diagram_area,
+        diff_pane_area,
+        Some(input_area),
+    );
 
     let mut chat_scrollbar: Option<NativeScrollbar> = None;
     let margins = if onboarding_welcome {
@@ -3810,12 +3391,6 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         });
     }
     let chrome_start = Instant::now();
-    if queued_height > 0 {
-        if let Some(ref mut capture) = debug_capture {
-            capture.render_order.push("draw_queued".to_string());
-        }
-        input_ui::draw_queued(frame, app, chunks[1], user_count + 1);
-    }
     if let Some(ref mut capture) = debug_capture {
         capture.render_order.push("draw_status".to_string());
     }
@@ -3835,13 +3410,30 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         frame.render_widget(Paragraph::new(blocker_lines), chunks[6]);
     }
 
-    let _input_cursor = input_ui::draw_input(
-        frame,
-        app,
-        chunks[7],
-        user_count + pending_count + 1,
-        &mut debug_capture,
-    );
+    if let Some(rows) = replay_banner {
+        frame.render_widget(Paragraph::new(rows), input_area);
+    } else {
+        input_ui::draw_input(
+            frame,
+            app,
+            input_area,
+            user_count + pending_count + 1,
+            &mut debug_capture,
+        );
+    }
+    if queue_area.height > 0 {
+        if let Some(ref mut capture) = debug_capture {
+            capture.render_order.push("draw_queued".to_string());
+        }
+        input_ui::draw_queued_aligned(
+            frame,
+            app,
+            queue_area,
+            user_count + 1,
+            Alignment::Left,
+            queue_hint.unwrap_or(0),
+        );
+    }
 
     if overscroll_height > 0 {
         input_ui::draw_overscroll_status(frame, app, chunks[8]);
@@ -3949,11 +3541,11 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     // Command-suggestion popover: a late overlay pass so the palette floats
     // over existing rows (blank space, pinned footer, or the transcript tail)
     // instead of reserving layout height and shoving everything around.
-    input_ui::draw_command_suggestions_overlay(frame, app, chunks[7]);
+    input_ui::draw_command_suggestions_overlay(frame, app, input_area);
 
     // Ctrl+R reverse prompt-history search overlay (drawn after the command
     // palette so it wins when both could be visible).
-    input_ui::draw_prompt_history_search_overlay(frame, app, chunks[7]);
+    input_ui::draw_prompt_history_search_overlay(frame, app, input_area);
 
     // Observe the rendered messages area for the anchor-stability (smoothness)
     // report. Runs on the final buffer so it sees exactly what the user sees.
@@ -3968,21 +3560,21 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
 
     let frame_elapsed = total_start.elapsed();
     if frame_elapsed >= Duration::from_millis(250) {
+        // A skipped widget pass costs no time in the phase breakdown.
+        let widget_render_ms = widget_render_ms.unwrap_or(0.0);
         crate::logging::warn(&format!(
             "TUI_RENDER_PHASES prepare={}ms messages={}ms chrome={}ms widget_data={}ms widget_render={}ms final={}ms total={}ms",
             prep_elapsed.as_millis(),
             messages_draw.as_millis(),
             chrome_elapsed.as_millis(),
             widget_data_elapsed.as_millis(),
-            widget_render_ms.unwrap_or_default(),
+            widget_render_ms,
             frame_elapsed
                 .saturating_sub(prep_elapsed)
                 .saturating_sub(messages_draw)
                 .saturating_sub(chrome_elapsed)
                 .saturating_sub(widget_data_elapsed)
-                .saturating_sub(Duration::from_secs_f32(
-                    widget_render_ms.unwrap_or_default() / 1000.0,
-                ))
+                .saturating_sub(Duration::from_secs_f32(widget_render_ms / 1000.0))
                 .as_millis(),
             frame_elapsed.as_millis(),
         ));

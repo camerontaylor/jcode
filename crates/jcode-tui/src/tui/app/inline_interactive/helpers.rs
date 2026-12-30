@@ -104,15 +104,16 @@ pub(super) fn save_agent_model_override(
 }
 
 pub(super) fn model_entry_base_name(entry: &PickerEntry) -> String {
-    if entry.effort.is_some() {
-        entry
-            .name
-            .rsplit_once(" (")
-            .map(|(base, _)| base.to_string())
-            .unwrap_or_else(|| entry.name.clone())
-    } else {
-        entry.name.clone()
+    model_entry_base_name_ref(entry).to_owned()
+}
+
+pub(super) fn model_entry_base_name_ref(entry: &PickerEntry) -> &str {
+    if entry.effort.is_some()
+        && let Some((base, _)) = entry.name.rsplit_once(" (")
+    {
+        return base;
     }
+    &entry.name
 }
 
 pub(super) fn openrouter_route_model_id(model: &str) -> String {
@@ -250,6 +251,130 @@ pub(super) fn agent_model_default_summary(target: AgentModelTarget, app: &App) -
     };
 
     normalize_agent_model_summary(target, summary)
+}
+
+impl App {
+    pub(in crate::tui::app) fn picker_fuzzy_score(pattern: &str, text: &str) -> Option<i32> {
+        jcode_fuzzy::fuzzy_score_tokens(pattern, text)
+    }
+
+    pub(in crate::tui::app) fn is_login_starter_entry(entry: &crate::tui::PickerEntry) -> bool {
+        match entry.action {
+            crate::tui::PickerAction::AutoApiKey
+            | crate::tui::PickerAction::ExpandLoginProviders => true,
+            crate::tui::PickerAction::Login(provider) => matches!(
+                provider.target,
+                crate::provider_catalog::LoginProviderTarget::OpenAi
+                    | crate::provider_catalog::LoginProviderTarget::Claude
+                    | crate::provider_catalog::LoginProviderTarget::Antigravity
+                    | crate::provider_catalog::LoginProviderTarget::Gemini
+                    | crate::provider_catalog::LoginProviderTarget::AutoImport
+            ),
+            crate::tui::PickerAction::Account(_) => false,
+            _ => true,
+        }
+    }
+
+    pub(in crate::tui::app) fn apply_inline_interactive_filter(
+        picker: &mut InlineInteractiveState,
+    ) {
+        if picker_is_runtime_model_picker(picker) {
+            picker.filtered = model_filter::filtered_rows(&picker.entries, &picker.filter);
+        } else if picker.filter.is_empty() {
+            let collapsed_login = picker.kind == crate::tui::PickerKind::Login
+                && picker.entries.iter().any(|entry| {
+                    matches!(entry.action, crate::tui::PickerAction::ExpandLoginProviders)
+                });
+            if collapsed_login {
+                picker.filtered = picker
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, entry)| Self::is_login_starter_entry(entry).then_some(i))
+                    .collect();
+            } else {
+                picker.filtered = (0..picker.entries.len()).collect();
+            }
+        } else {
+            let query = picker.filter.trim();
+            // Prepare the query once per keystroke instead of re-parsing and
+            // re-lowercasing it for every entry.
+            let prepared = jcode_fuzzy::PreparedTokenQuery::new(&picker.filter);
+            let query_words: Vec<String> =
+                query.split_whitespace().map(|w| w.to_lowercase()).collect();
+            let mut scored: Vec<_> = picker
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| {
+                    if matches!(m.action, crate::tui::PickerAction::ExpandLoginProviders) {
+                        return None;
+                    }
+                    let score = prepared.score(&picker.filter_text(m))?;
+                    let exact = m.name.eq_ignore_ascii_case(query);
+                    let name_lower = m.name.to_lowercase();
+                    let literal = query_words.iter().all(|w| name_lower.contains(w.as_str()));
+                    let bonus = (m.usage_score / 10).min(30) as i32
+                        + if literal { 80 } else { 0 }
+                        + if m.recommended { 5 } else { 0 };
+                    Some((i, (exact, score.saturating_add(bonus))))
+                })
+                .collect();
+            scored.sort_by(|a, b| {
+                let left = &picker.entries[a.0];
+                let right = &picker.entries[b.0];
+                b.1.cmp(&a.1)
+                    .then_with(|| left.recommendation_rank.cmp(&right.recommendation_rank))
+                    .then_with(|| left.name.cmp(&right.name))
+            });
+            picker.filtered = scored.into_iter().map(|(i, _)| i).collect();
+        }
+        if picker.filtered.is_empty() {
+            picker.selected = 0;
+        } else {
+            picker.selected = picker.selected.min(picker.filtered.len() - 1);
+        }
+    }
+
+    pub(in crate::tui::app) fn tab_complete_inline_interactive_filter(
+        picker: &mut InlineInteractiveState,
+    ) {
+        if picker.filtered.is_empty() {
+            return;
+        }
+        if picker.filtered.len() == 1 {
+            let name = picker.entries[picker.filtered[0]].name.clone();
+            picker.filter = name;
+            Self::apply_inline_interactive_filter(picker);
+            return;
+        }
+        let names: Vec<&str> = picker
+            .filtered
+            .iter()
+            .map(|&i| picker.entries[i].name.as_str())
+            .collect();
+        let first = names[0].to_lowercase();
+        let first_chars: Vec<char> = first.chars().collect();
+        let mut prefix_len = first_chars.len();
+        for name in names.iter().skip(1) {
+            let lower = (*name).to_lowercase();
+            let chars: Vec<char> = lower.chars().collect();
+            let mut common = 0;
+            for (a, b) in first_chars.iter().zip(chars.iter()) {
+                if a == b {
+                    common += 1;
+                } else {
+                    break;
+                }
+            }
+            prefix_len = prefix_len.min(common);
+        }
+        if prefix_len > picker.filter.len() {
+            let first_original = &picker.entries[picker.filtered[0]].name;
+            picker.filter = first_original[..prefix_len].to_string();
+            Self::apply_inline_interactive_filter(picker);
+        }
+    }
 }
 
 #[cfg(test)]
