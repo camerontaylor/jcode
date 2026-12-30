@@ -60,7 +60,15 @@ fn history(session: &str) -> ServerEvent {
     ServerEvent::History {
         id: 1,
         session_id: session.to_string(),
-        messages: vec![],
+        // Applying history replaces the transcript. An empty one would bring
+        // the onboarding welcome back on hosts with no stored credentials.
+        messages: vec![crate::protocol::HistoryMessage {
+            response_stats: None,
+            role: "user".into(),
+            content: "test".into(),
+            tool_calls: None,
+            tool_data: None,
+        }],
         messages_base_count: None,
         images_unchanged: false,
         images: vec![],
@@ -115,6 +123,9 @@ impl Fixture {
         let mut app = crate::tui::app::tests::create_test_app();
         app.is_remote = true;
         app.remote_session_id = Some(session.to_string());
+        // Keep the onboarding welcome from outranking the form on hosts with
+        // no stored credentials, such as CI runners.
+        app.push_display_message(crate::tui::DisplayMessage::system("test"));
         ask_form::on_remote_loop_start(&mut app);
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let remote = {
